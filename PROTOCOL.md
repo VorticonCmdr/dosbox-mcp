@@ -125,7 +125,7 @@ answer 404 and are treated as implicit 1.0. When implemented, it
 returns exactly three fields and nothing else:
 
 ```json
-{"name": "dosbox-automation", "version": "0.84-da3", "mcp_protocol": "1.14"}
+{"name": "dosbox-automation", "version": "0.84-da3", "mcp_protocol": "1.15"}
 ```
 
 Its purpose is diagnostics before authentication: a client can

@@ -121,8 +121,10 @@ what the attached engine build supports:
 - **Debugger** — `debug_status`, `debug_pause`, `debug_continue`, `debug_step`,
   `debug_step_over`, `debug_run_to`, `debug_step_out`, `debug_wait`, `debug_breakpoint_add`,
   `debug_breakpoint_list`, `debug_breakpoint_delete`, `debug_watch_add`, `debug_watch_list`,
-  `debug_watch_delete`, `debug_disassemble`, `debug_backtrace`: full pause/step/breakpoint/watch
-  control, with conditions and ignore counts on breakpoints. Execution control needs an
+  `debug_watch_delete`, `debug_disassemble`, `debug_backtrace`, `debug_call`: full
+  pause/step/breakpoint/watch control, with conditions and ignore counts on breakpoints, and
+  `debug_call` to run a guest routine from the paused state and restore the machine afterwards
+  (protocol 1.15, `debug_call` feature). Execution control needs an
   interpreted CPU core (`normal`/`full`); disassembly and backtrace work on any build.
 - **Ghidra address mapping** — `debug_map_set_base`, `debug_map_to_live`, `debug_map_to_ghidra`,
   `debug_map_status`, `debug_map_auto`: pure client-side arithmetic translating between a Ghidra

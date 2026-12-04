@@ -18,8 +18,9 @@ import re
 # (mouse, batch, script/log, instance_id, ...) up through 1.13.0
 # (draft); 1.14.0 is this item (4.2) itself - dosbox/info finally sends
 # mcp_protocol/name for real, and GET /api/v1/hello is implemented on
-# the reference engine for the first time.
-BRIDGE_PROTOCOL = "1.14"
+# the reference engine for the first time. 1.15.0 adds debug/call,
+# wrapped by the debug_call tool.
+BRIDGE_PROTOCOL = "1.15"
 
 # Route groups (first path segment after /api/v1/) each protocol minor
 # adds, on top of everything every earlier minor already knew - nothing

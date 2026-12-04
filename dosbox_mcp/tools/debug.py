@@ -5,6 +5,115 @@
 import json
 
 
+_DEBUG_CALL_DEFAULT_TIMEOUT_MS = 10000
+_DEBUG_CALL_MAX_TIMEOUT_MS = 60000
+
+_DEBUG_CALL_REGISTERS = {
+    "type": "object",
+    "additionalProperties": {"type": "integer", "minimum": 0,
+                             "maximum": 0xFFFFFFFF},
+    "description": (
+        "Register overrides: eax ebx ecx edx esi edi ebp esp eflags "
+        "ds es fs gs. Unset registers keep their paused value."
+    ),
+}
+
+_DEBUG_CALL_MEMORY = {
+    "type": "array",
+    "maxItems": 256,
+    "description": "Memory patches applied before the call.",
+    "items": {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["address", "data"],
+        "properties": {
+            "address": {"type": "integer", "minimum": 0,
+                        "description": "Physical address in guest RAM."},
+            "data": {"type": "string", "description": "Bytes, base64."},
+        },
+    },
+}
+
+_DEBUG_CALL_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["kind", "segment", "offset"],
+    "properties": {
+        "kind": {"type": "string", "enum": ["near16", "far16", "near32"]},
+        "return": {
+            "type": "string",
+            "enum": ["push", "replace"],
+            "description": (
+                "push (default) the sentinel return address, or replace "
+                "the one already at SS:SP."
+            ),
+        },
+        "segment": {
+            "type": "integer", "minimum": 0, "maximum": 0xFFFF,
+            "description": "Real mode: entry segment. near32: the current CS selector.",
+        },
+        "offset": {"type": "integer", "minimum": 0, "maximum": 0xFFFFFFFF},
+        "stub_offset": {
+            "type": "integer", "minimum": 0, "maximum": 0xFFFC,
+            "description": "near16 only: CS offset of the 4-byte return stub (default 0xFFFC).",
+        },
+        "registers": _DEBUG_CALL_REGISTERS,
+        "memory": _DEBUG_CALL_MEMORY,
+        "cases": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 64,
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "registers": _DEBUG_CALL_REGISTERS,
+                    "memory": _DEBUG_CALL_MEMORY,
+                },
+            },
+        },
+        "ranges": {
+            "type": "array",
+            "maxItems": 16,
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["start", "end"],
+                "properties": {
+                    "space": {"type": "string", "enum": ["ram", "vram"]},
+                    "start": {"type": "integer", "minimum": 0},
+                    "end": {"type": "integer", "minimum": 0,
+                            "description": "Exclusive."},
+                },
+            },
+        },
+        "max_cycles": {
+            "type": "integer", "minimum": 1, "maximum": 4_000_000_000,
+            "description": "Per case (default 50000000).",
+        },
+        "max_diff_bytes": {
+            "type": "integer", "minimum": 1,
+            "description": "Per range and case (default 1 MiB); longer diffs set truncated.",
+        },
+        "timeout_ms": {
+            "type": "integer", "minimum": 1, "maximum": _DEBUG_CALL_MAX_TIMEOUT_MS,
+            "description": "Wall-clock bound for the whole request (default 10000).",
+        },
+        "timers": {
+            "type": "boolean",
+            "description": "Let hardware interrupts run (default false).",
+        },
+        "allow_unrestored": {
+            "type": "boolean",
+            "description": (
+                "Return registers and diffs even for cases whose "
+                "unrestored list is non-empty (default false)."
+            ),
+        },
+    },
+}
+
+
 def register(server, client, add_tool, feature=None, annotate=None):
     """annotate, when given, is symbols.make_annotator's bound
     (live_segment, live_offset) -> symbol-or-None function (2.17) -
@@ -580,6 +689,47 @@ def register(server, client, add_tool, feature=None, annotate=None):
         feature="backtrace",
     )
 
+    add_tool(
+        name="debug_call",
+        description=(
+            "Run one guest routine like its callers do, from the state the "
+            "debugger is paused in, and put the machine back afterwards - "
+            "for differential testing of a reimplementation against the "
+            "original. Pause first (debug_pause or a breakpoint hit); "
+            "status is 'not_paused' otherwise. kind: far16/near16 in real "
+            "mode, near32 in protected mode with a 32-bit code segment; "
+            "paging must be off. Each entry in cases (up to 64) runs from "
+            "the same paused state with its own register overrides and "
+            "memory patches (physical address + base64 bytes); a single "
+            "case can be given with top-level registers/memory instead. "
+            "return: 'push' (default) pushes the sentinel return address "
+            "like a call; use 'replace' when paused at the routine's first "
+            "instruction, where the caller's return address is already at "
+            "SS:SP, or every stack argument shifts by one slot. ranges "
+            "(up to 16, end exclusive, space 'ram' or 'vram') select which "
+            "memory to diff. Restored after every case: guest RAM, VGA "
+            "memory and latches, CPU/FPU state, cycle counters. Not "
+            "restored: device state reached through port I/O, DOSBox-side "
+            "DOS state (open files, current directory, EMS mappings, mouse "
+            "driver) and machine time. Each result lists every port "
+            "access, interrupt and DOSBox handler call, plus 'unrestored': "
+            "what the routine may have changed outside the snapshot. A "
+            "case with a non-empty unrestored list isn't trustworthy, so "
+            "its registers and ranges are withheld (withheld:true) unless "
+            "allow_unrestored is true. Hardware interrupts stay off unless "
+            "timers is true, so the same inputs give the same result. The "
+            "engine handles no other request while the routine runs; "
+            "max_cycles and timeout_ms bound it. Needs a debugger build "
+            "(feature debug_call); limits are in "
+            "dosbox_status(detail:true).info.capabilities.debug_call."
+        ),
+        risk="mutate_guest",
+        title="Call Guest Routine",
+        schema=_DEBUG_CALL_SCHEMA,
+        handler=lambda args: _call(client, args),
+        feature="debug_call",
+    )
+
 
 def _annotate_stop_dict(stop, annotate):
     """Mutates stop (a DebugStopToJson-shaped dict, or the top-level
@@ -770,4 +920,31 @@ def _backtrace(client, args, annotate=None):
     result = client.get("/api/v1/debug/backtrace", params=args)
     if annotate:
         _annotate_backtrace(result, annotate)
+    return [types.TextContent(type="text", text=json.dumps(result, indent=2))]
+
+
+def _withhold_unrestored(result):
+    """A case with a non-empty unrestored list touched state the
+    engine's restore doesn't cover (port I/O, DOSBox-side handlers,
+    machine time), so its registers and diffs may not reflect the
+    routine alone. PROTOCOL.md 1.15.0 says a client treats those as
+    untrustworthy unless it opted in; the opted-out answer keeps
+    everything that explains why and drops what would be misleading."""
+    for case in result.get("results", []):
+        if case.get("unrestored"):
+            case.pop("registers", None)
+            case.pop("ranges", None)
+            case["withheld"] = True
+
+
+def _call(client, args):
+    import mcp.types as types
+    body = {k: v for k, v in args.items() if k != "allow_unrestored"}
+    timeout_ms = args.get("timeout_ms", _DEBUG_CALL_DEFAULT_TIMEOUT_MS)
+    # Same transport slack as _wait: the engine's own deadline must fire
+    # before httpx gives up on the connection.
+    result = client.post("/api/v1/debug/call", json=body,
+                         timeout=(timeout_ms / 1000.0) + 5.0)
+    if not args.get("allow_unrestored", False):
+        _withhold_unrestored(result)
     return [types.TextContent(type="text", text=json.dumps(result, indent=2))]

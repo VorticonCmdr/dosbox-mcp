@@ -68,6 +68,7 @@ const TOOLS = [
   ["debug_watch_delete", false, "Debugger", "debugger", "Remove a watch by its resolved flat address, or all if omitted.", "{\"address\": 987654}"],
   ["debug_disassemble", true, "Debugger", "debugger", "Decode x86 instructions to assembly text from segment:offset. Doesn't need the debugger capability.", "{\"segment\": 4660, \"offset\": 256, \"count\": 10}"],
   ["debug_backtrace", true, "Debugger", "debugger", "Best-effort SS:BP call-stack walk from the current CS:EIP, with per-frame confidence.", "{\"max_frames\": 8}"],
+  ["debug_call", false, "Debugger", "debug_call", "Run a guest routine from the paused state, once per case, and restore the machine; returns registers, memory diffs and anything the restore can't cover.", "{\"kind\": \"far16\", \"segment\": 4096, \"offset\": 256, \"cases\": [{\"registers\": {\"eax\": 10}}], \"ranges\": [{\"start\": 131072, \"end\": 143360}]}"],
 
   ["debug_map_set_base", false, "Ghidra address mapping", "debugger", "Anchor the mapping at one known correspondence point, e.g. the entry point.", "{\"ghidra_address\": 256, \"live_segment\": 4660, \"live_offset\": 256}"],
   ["debug_map_to_live", true, "Ghidra address mapping", "debugger", "Ghidra address to segment:offset.", "{\"ghidra_address\": 336}"],

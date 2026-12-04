@@ -68,7 +68,7 @@ def test_all_tools_registered_regardless_of_features():
     for t in ("debug_status", "debug_pause", "debug_continue", "debug_step",
               "debug_breakpoint_add", "debug_breakpoint_list", "debug_breakpoint_delete",
               "debug_watch_add", "debug_watch_list", "debug_watch_delete",
-              "debug_backtrace", "debug_step_out"):
+              "debug_backtrace", "debug_step_out", "debug_call"):
         assert t in names
     for t in ("debug_map_set_base", "debug_map_auto", "debug_map_to_live",
               "debug_map_to_ghidra", "debug_map_status"):
@@ -138,6 +138,7 @@ class TestCapabilityModes:
         assert "debug_map_set_base" in names
         assert "debug_map_auto" not in names
         assert "debug_step_out" not in names
+        assert "debug_call" not in names
         # debug_symbols_load/status (2.17) are the same kind of
         # bridge-local bookkeeping as debug_map_set_base - never reaches
         # the engine, so they survive observe mode too.
@@ -175,6 +176,7 @@ class TestCapabilityModes:
         assert "mem_snapshot" not in names
         assert "mem_diff" not in names
         assert "debug_step_out" not in names
+        assert "debug_call" not in names
         assert "batch_execute" not in names
 
     def test_full_registers_everything(self):

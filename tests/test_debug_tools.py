@@ -9,6 +9,7 @@ from dosbox_mcp.tools.debug import (
     _breakpoint_add,
     _breakpoint_delete,
     _breakpoint_list,
+    _call,
     _continue,
     _disassemble,
     _pause,
@@ -492,3 +493,101 @@ class TestSymbolAnnotation:
         result = _status(client, annotate)
 
         assert "symbol" not in json.loads(result[0].text)["stop"]["breakpoint"]
+
+
+class TestDebugCall:
+    _BASE = {"kind": "far16", "segment": 0x1000, "offset": 0x100}
+
+    @staticmethod
+    def _case(unrestored):
+        return {
+            "returned": True,
+            "error": None,
+            "cycles": 7,
+            "registers": {"eax": 13, "cs": 0xF000, "eip": 0x1000},
+            "ranges": [{"space": "ram", "start": 0, "end": 16,
+                        "changed_bytes": 1, "truncated": False,
+                        "diffs": [{"address": 4, "data": "AQ=="}]}],
+            "ports": [],
+            "interrupts": [],
+            "handlers": [],
+            "unrestored": unrestored,
+        }
+
+    def test_posts_to_debug_call_without_the_bridge_only_option(self):
+        client = _FakeClient({"status": "ok", "results": []})
+        args = dict(self._BASE, cases=[{"registers": {"eax": 1}}],
+                    allow_unrestored=True)
+
+        _call(client, args)
+
+        assert client.last_method == "post"
+        assert client.last_path == "/api/v1/debug/call"
+        assert "allow_unrestored" not in client.last_kwargs["json"]
+        assert client.last_kwargs["json"]["cases"] == [{"registers": {"eax": 1}}]
+
+    def test_caller_args_are_not_mutated(self):
+        client = _FakeClient({"status": "ok", "results": []})
+        args = dict(self._BASE, allow_unrestored=False)
+
+        _call(client, args)
+
+        assert args["allow_unrestored"] is False
+
+    def test_transport_timeout_outlasts_the_engine_default(self):
+        client = _FakeClient({"status": "ok", "results": []})
+
+        _call(client, dict(self._BASE))
+
+        assert client.last_kwargs["timeout"] == 15.0
+
+    def test_transport_timeout_follows_an_explicit_timeout_ms(self):
+        client = _FakeClient({"status": "ok", "results": []})
+
+        _call(client, dict(self._BASE, timeout_ms=60000))
+
+        assert client.last_kwargs["timeout"] == 65.0
+
+    def test_clean_case_is_returned_whole(self):
+        client = _FakeClient({"status": "ok", "results": [self._case([])]})
+
+        result = json.loads(_call(client, dict(self._BASE))[0].text)
+
+        case = result["results"][0]
+        assert case["registers"]["eax"] == 13
+        assert case["ranges"][0]["diffs"] == [{"address": 4, "data": "AQ=="}]
+        assert "withheld" not in case
+
+    def test_unrestored_case_withholds_registers_and_diffs_by_default(self):
+        client = _FakeClient({"status": "ok",
+                              "results": [self._case([]),
+                                          self._case(["port_io"])]})
+
+        result = json.loads(_call(client, dict(self._BASE))[0].text)
+
+        clean, dirty = result["results"]
+        assert "withheld" not in clean
+        assert dirty["withheld"] is True
+        assert "registers" not in dirty
+        assert "ranges" not in dirty
+        # What explains the withholding stays visible.
+        assert dirty["unrestored"] == ["port_io"]
+        assert dirty["cycles"] == 7
+
+    def test_allow_unrestored_returns_every_case_whole(self):
+        client = _FakeClient({"status": "ok",
+                              "results": [self._case(["elapsed_time"])]})
+
+        result = json.loads(_call(client, dict(self._BASE,
+                                               allow_unrestored=True))[0].text)
+
+        case = result["results"][0]
+        assert case["registers"]["eax"] == 13
+        assert "withheld" not in case
+
+    def test_not_paused_passes_through(self):
+        client = _FakeClient({"status": "not_paused"})
+
+        result = json.loads(_call(client, dict(self._BASE))[0].text)
+
+        assert result == {"status": "not_paused"}
