@@ -11,7 +11,14 @@ import pytest
 
 from dosbox_mcp.client import DosboxClient, DosboxError
 from dosbox_mcp.config import Config
-from dosbox_mcp.connection import Connection, EngineRestarted, NotConnected, guard
+from dosbox_mcp.connection import (
+    BadRequest,
+    CallTimedOut,
+    Connection,
+    EngineRestarted,
+    NotConnected,
+    guard,
+)
 
 
 TOKEN = "0" * 64
@@ -779,19 +786,213 @@ class TestTransportErrorHandling:
         with pytest.raises(NotConnected, match="Cannot reach dosbox"):
             conn.ensure_connected()
 
-    def test_call_detaches_and_raises_not_connected_on_timeout(self):
+    def _connected_then(self, handler):
+        """A live connection whose client now answers with `handler`."""
         conn = _connectable({"features": {}, "mcp_protocol": "1.0"})
         conn.ensure_connected()
         assert conn.connected
-
-        def timeout_handler(request):
-            raise httpx.ReadTimeout("timed out", request=request)
         conn._client = DosboxClient(conn.base_url, TOKEN,
-                                    transport=httpx.MockTransport(timeout_handler))
+                                    transport=httpx.MockTransport(handler))
+        return conn
 
+    @pytest.mark.parametrize("exc", [httpx.ReadTimeout, httpx.WriteTimeout,
+                                     httpx.PoolTimeout])
+    def test_a_timeout_on_an_established_connection_does_not_detach(self, exc):
+        # A slow engine (paused, a long wait_for) is not a gone one:
+        # dropping the shared client would close it under every other
+        # in-flight call. The call is reported, not retried.
+        calls = []
+
+        def handler(request):
+            calls.append(request)
+            raise exc("timed out", request=request)
+        conn = self._connected_then(handler)
+        client = conn._client
+
+        with pytest.raises(CallTimedOut, match="unknown whether the engine applied it"):
+            conn.post("/api/v1/memory/write", json={})
+        assert conn.connected
+        assert conn._client is client
+        assert len(calls) == 1  # never auto-retried
+
+    def test_guard_reports_a_timeout_with_its_own_code(self):
+        def handler(request):
+            raise httpx.ReadTimeout("timed out", request=request)
+        conn = self._connected_then(handler)
+        result = guard(conn, lambda args: conn.get("/api/v1/status"),
+                       tool_name="dosbox_status")({})
+        assert result.isError
+        assert "timed out" in result.content[0].text
+        assert conn.connected
+
+    @pytest.mark.parametrize("exc", [httpx.ConnectError, httpx.ConnectTimeout,
+                                     httpx.ReadError, httpx.RemoteProtocolError])
+    def test_connect_and_network_errors_still_detach(self, exc):
+        def handler(request):
+            raise exc("gone", request=request)
+        conn = self._connected_then(handler)
         with pytest.raises(NotConnected, match="stopped responding"):
             conn.get("/api/v1/status")
         assert not conn.connected
+
+    def test_a_local_protocol_error_is_a_bad_request_and_does_not_detach(self):
+        def handler(request):
+            raise httpx.LocalProtocolError("Illegal header value")
+        conn = self._connected_then(handler)
+        with pytest.raises(BadRequest, match="Illegal header value"):
+            conn.get("/api/v1/status")
+        assert conn.connected
+        result = guard(conn, lambda args: conn.get("/api/v1/status"))({})
+        assert result.isError
+        assert "could not be sent" in result.content[0].text
+
+
+class TestSpawnAttach:
+    """bridge_start's attach (server._make_attach) must prove the
+    answering process is the child it spawned: authenticate with
+    exactly the spawn token, never the token file / env fallback."""
+
+    INFO = {"features": {}, "mcp_protocol": "1.0", "instance_id": "foreign"}
+
+    def _foreign_conn(self, tmp_path, monkeypatch, token=None):
+        monkeypatch.delenv("DOSBOX_API_TOKEN", raising=False)
+        token_file = tmp_path / "token"
+        token_file.write_text("foreign-token")
+        config = Config(base_url="http://127.0.0.1:8386", token=token,
+                        token_file=token_file)
+        return Connection(config, transport=_routes(
+            info=self.INFO, require_token="foreign-token"))
+
+    def test_a_foreign_instance_on_the_port_fails_the_spawn_attach(
+            self, tmp_path, monkeypatch):
+        from dosbox_mcp.server import _make_attach
+        conn = self._foreign_conn(tmp_path, monkeypatch)
+        with pytest.raises(NotConnected, match="rejected the spawn token"):
+            _make_attach(conn)(conn.base_url, "spawn-token")
+        assert not conn.connected
+        assert conn.engine_info == {}
+        # A spawn token the child never accepted is not left behind to
+        # shadow the real token file.
+        assert conn.config.token is None
+
+    def test_a_failed_spawn_attach_keeps_the_previous_token(
+            self, tmp_path, monkeypatch):
+        from dosbox_mcp.server import _make_attach
+        conn = self._foreign_conn(tmp_path, monkeypatch, token="foreign-token")
+        conn.ensure_connected()
+        with pytest.raises(NotConnected):
+            _make_attach(conn)(conn.base_url, "spawn-token")
+        assert not conn.connected
+        assert conn.config.token == "foreign-token"
+        # The ordinary path still works afterwards.
+        conn.ensure_connected()
+        assert conn.connected
+
+    def test_the_spawned_child_passes_and_its_token_is_remembered(
+            self, tmp_path, monkeypatch):
+        from dosbox_mcp.server import _make_attach
+        monkeypatch.delenv("DOSBOX_API_TOKEN", raising=False)
+        config = Config(base_url="http://127.0.0.1:8386",
+                        token_file=tmp_path / "missing")
+        conn = Connection(config, transport=_routes(
+            info=self.INFO, require_token="spawn-token"))
+        info = _make_attach(conn)(conn.base_url, "spawn-token")
+        assert info["instance_id"] == "foreign"
+        assert conn.connected
+        assert conn.config.token == "spawn-token"
+
+    def test_the_ordinary_attach_still_falls_back_to_the_token_file(
+            self, tmp_path, monkeypatch):
+        conn = self._foreign_conn(tmp_path, monkeypatch, token="stale")
+        conn.ensure_connected()
+        assert conn.connected
+
+
+class TestConcurrentDetach:
+    """A detach from another thread (bridge_connect/disconnect/stop, or
+    another call's transport failure) must never surface as
+    AttributeError/RuntimeError, and a thread failing on an old client
+    must not tear down a newer connection."""
+
+    def test_detach_between_snapshot_and_request_is_a_clean_not_connected(self):
+        conn = _connectable({"features": {}, "mcp_protocol": "1.0"})
+        conn.ensure_connected()
+        real_snapshot = conn._snapshot
+
+        def racing_snapshot():
+            snap = real_snapshot()
+            conn.detach()  # another thread wins the race right here
+            return snap
+        conn._snapshot = racing_snapshot
+
+        # The old code re-read self._client (None) -> AttributeError;
+        # the request on the now-closed httpx client -> RuntimeError.
+        with pytest.raises(NotConnected, match="concurrent operation"):
+            conn.get("/api/v1/dosbox/info")
+
+        result = guard(conn, lambda args: conn.get("/api/v1/dosbox/info"))({})
+        assert result.isError
+
+    def test_detach_while_a_request_is_in_flight(self):
+        conn = _connectable({"features": {}, "mcp_protocol": "1.0"})
+        conn.ensure_connected()
+
+        def handler(request):
+            conn.detach()
+            raise httpx.ReadError("connection closed", request=request)
+        conn._client = DosboxClient(conn.base_url, TOKEN,
+                                    transport=httpx.MockTransport(handler))
+        with pytest.raises(NotConnected, match="concurrent operation"):
+            conn.get("/api/v1/status")
+
+    def test_a_failure_on_an_old_client_does_not_detach_the_new_one(self):
+        conn = _connectable({"features": {}, "mcp_protocol": "1.0"})
+        conn.ensure_connected()
+        replacement = {}
+
+        def handler(request):
+            # Another thread reconnects while this request is in flight;
+            # then this request's own socket fails.
+            conn.detach()
+            conn.ensure_connected()
+            replacement["client"] = conn._client
+            raise httpx.ReadError("reset", request=request)
+        conn._client = DosboxClient(conn.base_url, TOKEN,
+                                    transport=httpx.MockTransport(handler))
+        with pytest.raises(NotConnected):
+            conn.get("/api/v1/status")
+        assert conn.connected
+        assert conn._client is replacement["client"]
+
+    def test_many_threads_calling_while_others_detach(self):
+        conn = _connectable({"features": {}, "mcp_protocol": "1.0"})
+        conn.ensure_connected()
+        unexpected = []
+        stop = threading.Event()
+
+        def caller():
+            while not stop.is_set():
+                try:
+                    conn.get("/api/v1/dosbox/info")
+                except NotConnected:
+                    pass
+                except Exception as e:  # noqa: BLE001
+                    unexpected.append(e)
+
+        def detacher():
+            while not stop.is_set():
+                conn.detach()
+                time.sleep(0)
+
+        threads = [threading.Thread(target=caller) for _ in range(4)]
+        threads.append(threading.Thread(target=detacher))
+        for t in threads:
+            t.start()
+        time.sleep(0.5)
+        stop.set()
+        for t in threads:
+            t.join()
+        assert unexpected == []
 
 
 class TestDosboxErrorThroughGuard:

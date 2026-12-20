@@ -6,6 +6,7 @@ import json
 import os
 import stat
 import textwrap
+import threading
 import time
 from pathlib import Path
 
@@ -445,3 +446,153 @@ class TestReloadOnStart:
         with pytest.raises(LifecycleError, match="cannot reload config"):
             manager.start()
         assert not manager.running
+
+
+@pytest.fixture
+def short_lived_engine(tmp_path):
+    """Exits on its own shortly after starting - a crash, or the guest
+    running dosbox_shutdown on a managed instance."""
+    return _write_script(tmp_path / "short-engine", """
+        import sys, time
+        print("short engine up", flush=True)
+        print("about to die", file=sys.stderr, flush=True)
+        time.sleep(0.2)
+        sys.exit(3)
+    """)
+
+
+def _wait_until_exited(manager, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline and manager.running:
+        time.sleep(0.05)
+    assert not manager.running
+
+
+def _wait_until_dead(pid, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        time.sleep(0.05)
+    pytest.fail(f"child {pid} still alive")
+
+
+class TestSelfExitedChild:
+    def test_pid_and_running_agree_after_exit(self, short_lived_engine):
+        manager = InstanceManager(_config(binary=short_lived_engine),
+                                  attach=_ok_attach([]))
+        manager.start(deadline_seconds=5.0)
+        try:
+            _wait_until_exited(manager)
+            # bridge_status shows these side by side.
+            assert manager.pid is None
+        finally:
+            manager.shutdown()
+
+    def test_next_start_reaps_the_dead_childs_state_dir(self, short_lived_engine):
+        manager = InstanceManager(_config(binary=short_lived_engine),
+                                  attach=_ok_attach([]))
+        manager.start(deadline_seconds=5.0)
+        try:
+            first_dir = manager._state_dir
+            _wait_until_exited(manager)
+            assert first_dir.exists()  # not reaped until something asks
+            manager.start(deadline_seconds=5.0)
+            assert not first_dir.exists()
+            assert manager._state_dir != first_dir
+        finally:
+            manager.shutdown()
+        assert manager._state_dir is None
+
+    def test_stop_after_self_exit_cleans_up_and_says_so(self, short_lived_engine):
+        manager = InstanceManager(_config(binary=short_lived_engine),
+                                  attach=_ok_attach([]))
+        manager.start(deadline_seconds=5.0)
+        pid = manager.pid
+        state_dir = manager._state_dir
+        _wait_until_exited(manager)
+        with pytest.raises(LifecycleError,
+                           match=rf"pid {pid}\) had already exited.*code 3"):
+            manager.stop()
+        assert not state_dir.exists()
+        assert manager._proc is None
+        assert manager._readers == []
+        # Nothing left now - the ordinary refusal, not the exit report.
+        with pytest.raises(LifecycleError, match="no managed instance"):
+            manager.stop()
+
+    def test_logs_survive_exit_and_reaping_until_next_start(self, short_lived_engine):
+        manager = InstanceManager(_config(binary=short_lived_engine),
+                                  attach=_ok_attach([]))
+        manager.start(deadline_seconds=5.0)
+        _wait_until_exited(manager)
+        with pytest.raises(LifecycleError):
+            manager.stop()
+        lines = manager.logs()
+        assert "short engine up" in lines
+        assert "about to die" in lines
+
+
+class TestStopDuringStart:
+    def test_pending_start_reports_the_stop_truthfully(self, fake_engine):
+        manager = InstanceManager(_config(binary=fake_engine),
+                                  attach=_always_refused_attach)
+        result = {}
+
+        def run_start():
+            try:
+                manager.start(deadline_seconds=10.0)
+            except Exception as e:  # noqa: BLE001
+                result["error"] = e
+
+        thread = threading.Thread(target=run_start)
+        thread.start()
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not manager.running:
+            time.sleep(0.02)
+        assert manager.running
+        manager.stop()
+        thread.join(timeout=10.0)
+        assert not thread.is_alive()
+        assert isinstance(result["error"], SpawnError)
+        assert "stopped while it was still starting" in str(result["error"])
+        assert not manager.running
+
+
+class TestShutdown:
+    def test_terminates_running_child_and_removes_state_dir(self, fake_engine):
+        manager = InstanceManager(_config(binary=fake_engine),
+                                  attach=_ok_attach([]))
+        manager.start(deadline_seconds=5.0)
+        pid = manager.pid
+        state_dir = manager._state_dir
+        assert state_dir.exists()
+        manager.shutdown()
+        assert not manager.running
+        assert not state_dir.exists()
+        _wait_until_dead(pid)
+
+    def test_noop_when_nothing_was_spawned(self):
+        manager = InstanceManager(_config(), attach=_ok_attach([]))
+        manager.shutdown()
+        manager.shutdown()
+        assert not manager.running
+
+    def test_idempotent_after_stop(self, fake_engine):
+        manager = InstanceManager(_config(binary=fake_engine),
+                                  attach=_ok_attach([]))
+        manager.start(deadline_seconds=5.0)
+        manager.stop()
+        manager.shutdown()
+        assert not manager.running
+
+    def test_reaps_a_self_exited_child(self, short_lived_engine):
+        manager = InstanceManager(_config(binary=short_lived_engine),
+                                  attach=_ok_attach([]))
+        manager.start(deadline_seconds=5.0)
+        state_dir = manager._state_dir
+        _wait_until_exited(manager)
+        manager.shutdown()
+        assert not state_dir.exists()

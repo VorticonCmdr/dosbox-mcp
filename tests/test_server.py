@@ -3,13 +3,25 @@
 #
 
 import asyncio
+import atexit
+import contextlib
 import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
 
 import httpx
+import mcp.server.stdio
 import mcp.types as types
+import pytest
 
+from dosbox_mcp import server as server_module
 from dosbox_mcp.config import Config
 from dosbox_mcp.connection import Connection
+from dosbox_mcp.lifecycle import InstanceManager
 from dosbox_mcp.server import build_server
 from dosbox_mcp.tools.memory import _mem_read, _mem_write
 
@@ -703,3 +715,125 @@ def test_cpu_read_registers_hits_state_route():
     result = _cpu_state(_FakeClient())
     body = json.loads(result[0].text)
     assert body["registers"]["cs"] == 0x2000
+
+
+class _FakeShutdownManager:
+    def __init__(self):
+        self.shutdowns = 0
+
+    def shutdown(self):
+        self.shutdowns += 1
+
+
+class _FakeRunServer:
+    """Stands in for the built server in _run(): run() ends the way a
+    client disconnect (stdin EOF) ends a real one - by returning - or
+    raises `error`."""
+
+    def __init__(self, manager, error=None):
+        self.instance_manager = manager
+        self._error = error
+
+    def create_initialization_options(self):
+        return None
+
+    async def run(self, read, write, options):
+        if self._error is not None:
+            raise self._error
+
+
+def _patch_run(monkeypatch, fake_server):
+    @contextlib.asynccontextmanager
+    async def fake_stdio_server():
+        yield (None, None)
+
+    monkeypatch.setattr(mcp.server.stdio, "stdio_server", fake_stdio_server)
+    monkeypatch.setattr(server_module.Config, "load",
+                        staticmethod(lambda: Config(base_url="http://127.0.0.1:8386")))
+    monkeypatch.setattr(server_module, "build_server",
+                        lambda conn, mode="full", manager=None: fake_server)
+
+
+class TestShutdownOnExit:
+    def test_build_server_exposes_the_manager(self):
+        assert isinstance(_build().instance_manager, InstanceManager)
+        mine = _FakeShutdownManager()
+        assert build_server(_make_conn(), manager=mine).instance_manager is mine
+
+    def test_session_end_shuts_the_managed_instance_down(self, monkeypatch):
+        manager = _FakeShutdownManager()
+        _patch_run(monkeypatch, _FakeRunServer(manager))
+        registered, unregistered = [], []
+        monkeypatch.setattr(atexit, "register", registered.append)
+        monkeypatch.setattr(atexit, "unregister", unregistered.append)
+        before = signal.getsignal(signal.SIGTERM)
+        asyncio.run(server_module._run())
+        assert manager.shutdowns >= 1
+        assert registered == [manager.shutdown]
+        assert unregistered == [manager.shutdown]
+        # The SIGTERM handler is only installed for the server's run.
+        assert signal.getsignal(signal.SIGTERM) == before
+
+    def test_server_error_still_shuts_down(self, monkeypatch):
+        manager = _FakeShutdownManager()
+        _patch_run(monkeypatch,
+                   _FakeRunServer(manager, error=RuntimeError("boom")))
+        with pytest.raises(RuntimeError, match="boom"):
+            asyncio.run(server_module._run())
+        assert manager.shutdowns >= 1
+
+
+_SIGTERM_BRIDGE = """
+import sys, time
+from dosbox_mcp.config import Config
+from dosbox_mcp.lifecycle import InstanceManager
+from dosbox_mcp.server import _install_signal_shutdown
+
+config = Config(base_url="http://127.0.0.1:1", binary=sys.argv[1])
+manager = InstanceManager(config, attach=lambda base_url, token: {})
+manager.start(deadline_seconds=5.0)
+_install_signal_shutdown(manager)
+print(manager.pid, manager._state_dir, flush=True)
+while True:
+    time.sleep(0.05)
+"""
+
+_IDLE_ENGINE = """#!/usr/bin/env python3
+import time
+while True:
+    time.sleep(0.05)
+"""
+
+
+def test_sigterm_stops_the_spawned_engine(tmp_path):
+    """End to end in a real process: SIGTERM'ing the bridge must not
+    orphan its engine. The engine here ignores nothing and exits on the
+    terminate the handler sends."""
+    if sys.platform == "win32":
+        pytest.skip("POSIX signal delivery")
+    engine = tmp_path / "idle-engine"
+    engine.write_text(_IDLE_ENGINE, encoding="utf-8")
+    engine.chmod(0o755)
+    bridge = subprocess.Popen([sys.executable, "-c", _SIGTERM_BRIDGE, str(engine)],
+                              stdout=subprocess.PIPE, text=True)
+    try:
+        pid_text, state_dir = bridge.stdout.readline().split(maxsplit=1)
+        engine_pid, state_dir = int(pid_text), Path(state_dir.strip())
+        assert state_dir.exists()
+        bridge.send_signal(signal.SIGTERM)
+        assert bridge.wait(timeout=10) == -signal.SIGTERM
+        assert not state_dir.exists()
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            try:
+                os.kill(engine_pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        else:
+            os.kill(engine_pid, signal.SIGKILL)
+            pytest.fail("engine outlived the SIGTERM'd bridge")
+    finally:
+        if bridge.poll() is None:
+            bridge.kill()
+        bridge.stdout.close()

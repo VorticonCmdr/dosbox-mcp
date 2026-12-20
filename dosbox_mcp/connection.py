@@ -153,19 +153,52 @@ class Connection:
         host = httpx.URL(self._config.base_url).host
         return host in ("127.0.0.1", "localhost", "::1")
 
-    def _try_connect(self):
-        token = self._config.token or read_token(self._config.token_file)
-        if token is None and not self._tokenless_allowed():
-            raise NotConnected(self._no_token_message())
-
+    def _probe(self, token: str | None):
+        """Authenticate against /info with exactly `token` and negotiate
+        the protocol. Returns (client, info, effective) without touching
+        any connection state; the caller installs it. On failure the
+        probe client is closed (it used to leak) and the error is
+        re-raised: DosboxError for an HTTP refusal (so the caller can
+        decide what a 401 means), NotConnected for everything else."""
         client = DosboxClient(self._config.base_url, token,
                               transport=self._transport)
         try:
             info = client.get(INFO_PATH)
+            effective = effective_version(info, pin=self._config.protocol)
         except httpx.TransportError as e:
+            client.close()
             raise NotConnected(
                 f"Cannot reach dosbox at {self._config.base_url}: {e}"
             ) from None
+        except (IncompatiblePeer, ValueError) as e:
+            client.close()
+            raise NotConnected(str(e)) from e
+        except BaseException:
+            client.close()
+            raise
+        return client, info, effective
+
+    def _install(self, client, info, effective):
+        """Make a probed client the live connection. Caller holds _lock."""
+        self._client = client
+        self._engine_info = info
+        self._features = info.get("features", {})
+        self._capabilities = info.get("capabilities", {})
+        self._effective = effective
+        self._instance_id = info.get("instance_id")
+        self._generation += 1
+        log.info("attached to %s (%s, protocol %s)", self._config.base_url,
+                 info.get("version", "?"), self.effective_protocol)
+
+    def _try_connect(self):
+        """Attach with whatever token the normal lookup yields. Caller
+        holds _lock."""
+        token = self._config.token or read_token(self._config.token_file)
+        if token is None and not self._tokenless_allowed():
+            raise NotConnected(self._no_token_message())
+
+        try:
+            client, info, effective = self._probe(token)
         except DosboxError as e:
             if e.status == 401 and token is None:
                 # Tokenless attach was allowed by config but this engine
@@ -184,21 +217,46 @@ class Connection:
             raise NotConnected(
                 f"attach to {self._config.base_url} failed: {e.message}"
             ) from e
+        self._install(client, info, effective)
 
-        try:
-            effective = effective_version(info, pin=self._config.protocol)
-        except (IncompatiblePeer, ValueError) as e:
-            raise NotConnected(str(e)) from e
+    def attach_exact(self, token: str) -> dict:
+        """bridge_start's spawn-identity check: drop any current
+        connection and attach with exactly `token`, never falling back
+        to config.token, the token file or DOSBOX_API_TOKEN. Success is
+        meant to prove the answering process is the child that was
+        handed this token; _try_connect's stale-token fallback would
+        instead let a pre-existing instance already holding the port
+        (whose token file is readable) pass as the spawn.
 
-        self._client = client
-        self._engine_info = info
-        self._features = info.get("features", {})
-        self._capabilities = info.get("capabilities", {})
-        self._effective = effective
-        self._instance_id = info.get("instance_id")
-        self._generation += 1
-        log.info("attached to %s (%s, protocol %s)", self._config.base_url,
-                 info.get("version", "?"), self.effective_protocol)
+        config.token is only set to `token` once the attach succeeds:
+        a spawn token the child never accepted must not be left behind
+        to shadow the real token file for later ordinary attaches.
+
+        With webserver_require_auth=false the engine accepts any token,
+        so there this proves nothing about identity - inherent to that
+        opt-out, not something a token check can fix."""
+        with self._lock:
+            old = self._detach_locked()
+            try:
+                try:
+                    client, info, effective = self._probe(token)
+                except DosboxError as e:
+                    if e.status == 401:
+                        raise NotConnected(
+                            f"the instance at {self._config.base_url} "
+                            "rejected the spawn token - it is not the "
+                            "process bridge_start launched (another "
+                            "instance may hold the port)"
+                        ) from None
+                    raise NotConnected(
+                        f"attach to {self._config.base_url} failed: {e.message}"
+                    ) from e
+                self._install(client, info, effective)
+                self._config.token = token
+                return info
+            finally:
+                if old is not None:
+                    old.close()
 
     def ensure_connected(self):
         if self._client is not None:
@@ -209,62 +267,148 @@ class Connection:
             if self._client is None:
                 self._try_connect()
 
-    def detach(self):
-        if self._client is not None:
-            self._client.close()
+    def _snapshot(self):
+        """Connect if needed and return a consistent (client,
+        instance_id, generation) triple read under the lock. call() uses
+        this local client for the whole request instead of re-reading
+        self._client, which another thread may set to None (detach) or
+        replace (reconnect) at any moment."""
+        with self._lock:
+            if self._client is None:
+                self._try_connect()
+            return self._client, self._instance_id, self._generation
+
+    def _detach_locked(self):
+        """Clear connection state; caller holds _lock. Returns the old
+        client for the caller to close *after* releasing the lock -
+        close() is cheap, but there is no reason to hold the lock for it."""
+        old = self._client
         self._client = None
         self._features = {}
         self._capabilities = {}
         self._engine_info = {}
         self._effective = None
         self._instance_id = None
-        log.info("detached from dosbox")
+        if old is not None:
+            log.info("detached from dosbox")
+        return old
 
-    def call(self, method, path, **kwargs):
-        """Execute an HTTP call, reconnecting once on failure."""
-        self.ensure_connected()
-        old_id = self._instance_id
-        my_generation = self._generation
-        fn = getattr(self._client, method)
+    def detach(self):
+        with self._lock:
+            old = self._detach_locked()
+        if old is not None:
+            # Another thread may be mid-request on this client. Closing
+            # it under them is fine: call() recognises that its client is
+            # no longer the current one and reports NotConnected instead
+            # of whatever httpx raises (ReadError, or RuntimeError for a
+            # request started on an already-closed client).
+            old.close()
+
+    def _detach_if_current(self, client) -> bool:
+        """Detach only if `client` is still the live connection. A thread
+        whose own request failed must not tear down a newer connection
+        another thread already established. Returns whether it did."""
+        with self._lock:
+            if self._client is not client:
+                return False
+            old = self._detach_locked()
+        old.close()
+        return True
+
+    def _invoke(self, client, method, path, kwargs):
+        """One request on `client`, with transport failures sorted into
+        what they actually mean. DosboxError (an HTTP-level refusal) is
+        left for the caller."""
         try:
-            return fn(path, **kwargs)
-        except httpx.TransportError as e:
-            self.detach()
+            return getattr(client, method)(path, **kwargs)
+        except DosboxError:
+            raise
+        except (httpx.TransportError, RuntimeError) as e:
+            if self._client is not client:
+                # Lost a race: another thread detached or reconnected
+                # while this request was in flight (or before it was
+                # sent - httpx raises RuntimeError for a request on a
+                # closed client). Not this call's failure to act on.
+                raise NotConnected(
+                    "the connection was closed or replaced by a concurrent "
+                    "operation (bridge_connect/bridge_disconnect/reconnect) "
+                    "during the call - it is unknown whether the engine "
+                    f"applied it; retry if safe ({type(e).__name__})"
+                ) from e
+            if isinstance(e, httpx.ConnectTimeout):
+                # Could not even open a connection: treated as gone,
+                # like ConnectError below. Checked before
+                # TimeoutException, which it subclasses.
+                pass
+            elif isinstance(e, httpx.TimeoutException):
+                # Read/write/pool timeout on an established connection:
+                # the engine is slow (paused, long wait_for), not gone.
+                # Dropping the shared client here used to close it under
+                # every other in-flight call. Not retried: the request
+                # may be mutating and may already have been applied.
+                raise CallTimedOut(
+                    f"{method.upper()} {path} timed out ({type(e).__name__}) "
+                    "- it is unknown whether the engine applied it; the "
+                    "connection was kept. Check state before repeating a "
+                    "mutating call."
+                ) from e
+            elif isinstance(e, httpx.LocalProtocolError):
+                # The request itself was malformed client-side (e.g. an
+                # illegal header value built from caller input) - the
+                # engine never saw it and is fine.
+                raise BadRequest(
+                    f"{method.upper()} {path}: request could not be sent: {e}"
+                ) from e
+            elif isinstance(e, RuntimeError):
+                raise
+            self._detach_if_current(client)
             raise NotConnected(
                 f"dosbox went away or stopped responding during the call: {e}"
             ) from e
+
+    def call(self, method, path, **kwargs):
+        """Execute an HTTP call, reconnecting once on a stale-token 401."""
+        client, old_id, my_generation = self._snapshot()
+        try:
+            return self._invoke(client, method, path, kwargs)
         except DosboxError as e:
-            if e.status == 401:
-                with self._lock:
-                    # If another thread already reconnected on our
-                    # behalf (it hit the same 401 and got the lock
-                    # first), _generation has moved past what we
-                    # observed before the call - reuse its result
-                    # instead of detaching and reattaching again,
-                    # which is what produced a spurious EngineRestarted
-                    # under concurrent load: the second thread would
-                    # otherwise read _instance_id as None (the first
-                    # thread's detach() already cleared it) and compare
-                    # that against the freshly reconnected id.
-                    if self._generation == my_generation:
-                        self.detach()
+            if e.status != 401:
+                raise
+            with self._lock:
+                # If another thread already reconnected on our
+                # behalf (it hit the same 401 and got the lock
+                # first), _generation has moved past what we
+                # observed before the call - reuse its result
+                # instead of detaching and reattaching again,
+                # which is what produced a spurious EngineRestarted
+                # under concurrent load: the second thread would
+                # otherwise read _instance_id as None (the first
+                # thread's detach() already cleared it) and compare
+                # that against the freshly reconnected id. A plain
+                # detach since then (client None) still needs an attach.
+                old = None
+                if self._generation == my_generation or self._client is None:
+                    old = self._detach_locked()
+                    try:
                         self._try_connect()
-                    new_id = self._instance_id
-                # Only "both None" is ambiguous (neither side supports
-                # instance_id, so we genuinely cannot tell). Any other
-                # change - including one side None and the other set,
-                # which can only happen if the responding binary
-                # changed - is a restart signal: the 401 was not a
-                # stale token on the same process, it was a different
-                # process behind the same URL. Replaying a mutating
-                # request into a fresh guest session is worse than
-                # surfacing the restart, so don't retry the call at all.
-                if (old_id is not None or new_id is not None) \
-                        and old_id != new_id:
-                    raise EngineRestarted(old_id, new_id) from e
-                fn = getattr(self._client, method)
-                return fn(path, **kwargs)
-            raise
+                    finally:
+                        if old is not None:
+                            old.close()
+                client = self._client
+                new_id = self._instance_id
+            # Only "both None" is ambiguous (neither side supports
+            # instance_id, so we genuinely cannot tell). Any other
+            # change - including one side None and the other set,
+            # which can only happen if the responding binary
+            # changed - is a restart signal: the 401 was not a
+            # stale token on the same process, it was a different
+            # process behind the same URL. Replaying a mutating
+            # request into a fresh guest session is worse than
+            # surfacing the restart, so don't retry the call at all.
+            if (old_id is not None or new_id is not None) \
+                    and old_id != new_id:
+                raise EngineRestarted(old_id, new_id) from e
+            return self._invoke(client, method, path, kwargs)
 
     def get(self, path, **kwargs):
         return self.call("get", path, **kwargs)
@@ -284,6 +428,19 @@ class Connection:
 
 class NotConnected(Exception):
     pass
+
+
+class CallTimedOut(Exception):
+    """A request on an established connection timed out (read, write or
+    pool timeout). The connection is kept - a slow engine is not a gone
+    one - and the request is not retried, because whether the engine
+    applied it is unknown."""
+
+
+class BadRequest(Exception):
+    """The request could not be sent at all because it was malformed on
+    the bridge side (httpx.LocalProtocolError, e.g. an illegal header
+    value). The engine never saw it; the connection is unaffected."""
 
 
 class EngineRestarted(Exception):
@@ -383,6 +540,10 @@ def guard(connection: Connection, handler, feature=None, tool_name=None):
             return handler(args)
         except NotConnected as e:
             return to_error_result(str(e), tool=tool_name, code="not_connected")
+        except CallTimedOut as e:
+            return to_error_result(str(e), tool=tool_name, code="timeout")
+        except BadRequest as e:
+            return to_error_result(str(e), tool=tool_name, code="bad_request")
         except EngineRestarted as e:
             return to_error_result(
                 f"{e} - guest state (breakpoints, freezes, loaded "

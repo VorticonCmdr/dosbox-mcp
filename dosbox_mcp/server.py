@@ -3,6 +3,9 @@
 #
 
 import asyncio
+import atexit
+import os
+import signal
 
 import anyio.to_thread
 import mcp.server.stdio
@@ -56,10 +59,12 @@ def _make_attach(conn):
     the child with the token from the config dir the manager created.
     A port squatter cannot pass this (self-audit 2026-07-17)."""
     def attach(base_url, token):
-        conn.detach()
-        conn.config.token = token
-        conn.ensure_connected()
-        return conn.engine_info
+        # attach_exact, not ensure_connected: the latter falls back to
+        # the token file / DOSBOX_API_TOKEN on a 401, which would let a
+        # pre-existing instance already on the port pass as the child.
+        # base_url is the same conn.config.base_url the manager read
+        # (it shares conn's Config), so it needs no separate handling.
+        return conn.attach_exact(token)
     return attach
 
 
@@ -180,15 +185,98 @@ def build_server(conn, mode: str = "full", manager=None):
         return set(registry.keys())
 
     server.registered_tool_names = _registered_tool_names
+    # Exposed so _run() can stop what this bridge spawned when the
+    # server exits, whether or not the caller passed its own manager.
+    server.instance_manager = manager
     return server
+
+
+# Signals whose default action would kill the bridge without running
+# finally blocks or atexit, orphaning a spawned engine (still holding
+# its port) and leaking its state dir. SIGINT is not listed: Python
+# turns it into KeyboardInterrupt / task cancellation, which the
+# finally blocks in _run() already cover. getattr: SIGHUP does not
+# exist on Windows.
+_SHUTDOWN_SIGNALS = tuple(
+    sig for sig in (getattr(signal, "SIGTERM", None),
+                    getattr(signal, "SIGHUP", None))
+    if sig is not None
+)
+
+
+def _install_signal_shutdown(manager):
+    """Make SIGTERM (and SIGHUP where it exists) stop the managed child
+    before the bridge dies. Returns a callable restoring the previous
+    handlers.
+
+    The handler shuts the child down synchronously, then re-delivers
+    the signal with its default action - it deliberately does not raise
+    SystemExit into the event loop: unwinding asyncio.run() waits for
+    the stdio transport's stdin reader thread, which stays blocked in
+    read() until the client writes or closes stdin, so a SIGTERM'd
+    bridge could hang instead of exiting. Re-delivering keeps the exit
+    as prompt as the default disposition and the exit status honest.
+
+    On Windows, signal.signal(SIGTERM) is accepted but only fires for a
+    signal raised inside this process; an external kill is
+    TerminateProcess, which no handler can intercept (nor can SIGKILL
+    anywhere) - atexit and the finally blocks are all there is then.
+    """
+    previous = {}
+
+    def on_signal(signum, frame):
+        manager.shutdown()
+        signal.signal(signum, signal.SIG_DFL)
+        os.kill(os.getpid(), signum)
+
+    for sig in _SHUTDOWN_SIGNALS:
+        try:
+            previous[sig] = signal.signal(sig, on_signal)
+        except (ValueError, OSError):
+            # Not the main thread, or unsupported on this platform:
+            # atexit and the finally blocks still cover normal exits.
+            continue
+
+    def restore():
+        for sig, handler in previous.items():
+            try:
+                # None means a handler not installed from Python.
+                signal.signal(sig, handler if handler is not None
+                              else signal.SIG_DFL)
+            except (ValueError, OSError, TypeError):
+                pass
+
+    return restore
 
 
 async def _run():
     config = Config.load()
     conn = Connection(config)
     server = build_server(conn, mode=config.mode)
-    async with mcp.server.stdio.stdio_server() as (read, write):
-        await server.run(read, write, server.create_initialization_options())
+    manager = server.instance_manager
+    # Every exit path must stop what this bridge spawned (and only
+    # that - manager.shutdown() never touches an attached-to instance).
+    # atexit is the backstop for anything the finally blocks miss.
+    atexit.register(manager.shutdown)
+    restore_signals = _install_signal_shutdown(manager)
+    try:
+        async with mcp.server.stdio.stdio_server() as (read, write):
+            try:
+                await server.run(read, write,
+                                 server.create_initialization_options())
+            finally:
+                # Inside the stdio context on purpose: on Ctrl-C
+                # (task cancellation) leaving that context waits for
+                # the stdin reader thread, which may block until the
+                # client writes again - stop the child before that.
+                # On client disconnect (stdin EOF) server.run() simply
+                # returns and this runs straight away.
+                manager.shutdown()
+    finally:
+        # Idempotent; covers a failure entering the stdio context.
+        manager.shutdown()
+        restore_signals()
+        atexit.unregister(manager.shutdown)
 
 
 def main():

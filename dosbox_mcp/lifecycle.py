@@ -118,7 +118,11 @@ class InstanceManager:
 
     @property
     def pid(self) -> int | None:
-        return self._proc.pid if self._proc is not None else None
+        # Only a live child's pid is reported: bridge_status shows
+        # running and pid side by side, and once the child has exited
+        # (crash, guest-side dosbox_shutdown) its number is free for the
+        # OS to hand to an unrelated process.
+        return self._proc.pid if self.running else None
 
     def build_argv(self) -> list[str]:
         if self._config.binary is None:
@@ -211,6 +215,11 @@ class InstanceManager:
                     f"an instance is already managed (pid {self.pid}) - "
                     "stop it before starting another"
                 )
+            # A previous child that exited on its own still holds its
+            # pipes, reader threads and state dir; release them before
+            # the fields below are overwritten, or the old state dir
+            # would leak for the rest of the bridge's lifetime.
+            self._reap_exited()
             self._reload_config()
             argv = self.build_argv()
 
@@ -279,14 +288,19 @@ class InstanceManager:
                 self._start_reader(self._proc.stdout),
                 self._start_reader(self._proc.stderr),
             ]
+            # The lock is released for the attach (it can take up to
+            # deadline_seconds), so a concurrent stop()/shutdown() may
+            # tear this child down meanwhile. Everything below works on
+            # this local handle and checks it is still the managed one,
+            # rather than re-reading self._proc.
+            proc = self._proc
 
         try:
-            return self._attach_with_retry(token, deadline_seconds)
+            return self._attach_with_retry(proc, token, deadline_seconds)
         except SpawnError:
             raise
         except Exception as e:
-            self._terminate_child()
-            self._cleanup()
+            self._abandon(proc)
             raise SpawnError(
                 f"spawned pid did not pass the authenticated attach: {e}. "
                 f"Engine output:\n{self._stderr_tail()}"
@@ -294,13 +308,48 @@ class InstanceManager:
 
     def stop(self) -> None:
         with self._lock:
-            if self._proc is None or self._proc.poll() is not None:
+            if self._proc is None:
                 raise LifecycleError(
                     "no managed instance to stop - this bridge only stops "
                     "what it spawned, never an instance it merely attached to"
                 )
+            pid = self._proc.pid
+            code = self._reap_exited()
+            if code is not None:
+                # Still an error, not a quiet success: bridge_stop would
+                # otherwise report "managed instance stopped" for a
+                # child this call never stopped. The leftovers are
+                # released either way, so a retry is not needed.
+                raise LifecycleError(
+                    f"the managed instance (pid {pid}) had already exited "
+                    f"on its own (code {code}) - released what it left "
+                    "behind; bridge_logs still shows its output"
+                )
             self._terminate_child()
             self._cleanup()
+
+    def shutdown(self) -> None:
+        """Best-effort teardown for bridge exit: stop the child this
+        bridge spawned (if any, alive or not) and remove its state dir.
+        Never raises and is idempotent - it runs from finally blocks,
+        atexit and a signal handler, possibly more than once.
+
+        Only ever touches self._proc, which is set solely by start():
+        an instance this bridge merely attached to is never stopped.
+        """
+        # Bounded wait for the lock: a concurrent stop() may hold it for
+        # the terminate-then-kill grace. Past that, proceed anyway -
+        # leaving the child running at exit is worse than racing a
+        # stop() that is itself stuck.
+        acquired = self._lock.acquire(timeout=_STOP_GRACE_SECONDS + 2.0)
+        try:
+            self._terminate_child()
+            self._cleanup()
+        except Exception:  # noqa: BLE001 - best-effort at exit
+            log.exception("shutting down the managed instance failed")
+        finally:
+            if acquired:
+                self._lock.release()
 
     def logs(self, n: int | None = None) -> list[str]:
         if self._ring is None:
@@ -318,7 +367,8 @@ class InstanceManager:
         thread.start()
         return thread
 
-    def _attach_with_retry(self, token: str, deadline_seconds: float) -> dict:
+    def _attach_with_retry(self, proc: subprocess.Popen, token: str,
+                           deadline_seconds: float) -> dict:
         """Retry the authenticated attach until it succeeds or
         `deadline_seconds` elapses: the child needs a moment after
         spawning before its listener is up, and there is no separate
@@ -326,9 +376,16 @@ class InstanceManager:
         deadline = time.monotonic() + deadline_seconds
         last_error: Exception | None = None
         while time.monotonic() < deadline:
-            if self._proc.poll() is not None:
-                code = self._proc.returncode
-                self._cleanup()
+            if self._proc is not proc:
+                # stop()/shutdown() ran while the lock was released;
+                # they already terminated and cleaned up this child.
+                raise SpawnError(
+                    "the spawned instance was stopped while it was still "
+                    "starting - nothing is running now"
+                )
+            if proc.poll() is not None:
+                code = proc.returncode
+                self._abandon(proc)
                 raise SpawnError(
                     f"engine exited during startup (code {code}). "
                     f"Engine output:\n{self._stderr_tail()}"
@@ -343,8 +400,7 @@ class InstanceManager:
                 # the deadline below is the actual bound.
                 last_error = e
                 time.sleep(_POLL_INTERVAL)
-        self._terminate_child()
-        self._cleanup()
+        self._abandon(proc)
         raise SpawnError(
             f"engine did not accept the authenticated attach within "
             f"{deadline_seconds:.1f}s ({last_error}). "
@@ -356,6 +412,29 @@ class InstanceManager:
         for thread in self._readers:
             thread.join(timeout=1.0)
         return "\n".join(self._ring.tail(20)) if self._ring else ""
+
+    def _abandon(self, proc: subprocess.Popen) -> None:
+        """Tear down a child whose start failed - unless a concurrent
+        stop()/shutdown() already did (and maybe a newer start() since
+        replaced it), in which case there is nothing of ours left."""
+        with self._lock:
+            if self._proc is not proc:
+                return
+            self._terminate_child()
+            self._cleanup()
+
+    def _reap_exited(self) -> int | None:
+        """Caller holds the lock. If the managed child has exited by
+        itself, release its pipes, reader threads and state dir and
+        return its exit code; otherwise do nothing and return None.
+        The RingLog is kept on purpose: its output is how an operator
+        finds out why the child died, so bridge_logs serves it until
+        the next start() replaces it."""
+        proc = self._proc
+        if proc is None or proc.poll() is None:
+            return None
+        self._cleanup()
+        return proc.returncode
 
     def _terminate_child(self) -> None:
         proc = self._proc
