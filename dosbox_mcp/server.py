@@ -6,6 +6,7 @@ import asyncio
 import atexit
 import os
 import signal
+import sys
 
 import anyio.to_thread
 import mcp.server.stdio
@@ -250,8 +251,9 @@ def _install_signal_shutdown(manager):
     return restore
 
 
-async def _run():
-    config = Config.load()
+async def _run(config: Config | None = None):
+    if config is None:
+        config = Config.load()
     conn = Connection(config)
     server = build_server(conn, mode=config.mode)
     manager = server.instance_manager
@@ -281,4 +283,13 @@ async def _run():
 
 
 def main():
-    asyncio.run(_run())
+    # Loaded here, before asyncio and the stdio transport start: a
+    # malformed or invalid config file is an operator error, reported as
+    # its one-line message (exit 2, like `dosbox-mcp probe`) - not a
+    # traceback the MCP client shows as an unexplained crash.
+    try:
+        config = Config.load()
+    except ValueError as e:
+        print(str(e), file=sys.stderr)
+        sys.exit(2)
+    asyncio.run(_run(config))

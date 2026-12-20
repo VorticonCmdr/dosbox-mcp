@@ -59,7 +59,11 @@ def _cmd_setup(args) -> int:
         changes["headless"] = args.headless
 
     if not changes:
-        config = Config.load()
+        try:
+            config = Config.load()
+        except ValueError as e:
+            print(str(e), file=sys.stderr)
+            return 2
         current = {
             "config_file": str(path),
             "binary": str(config.binary) if config.binary else None,
@@ -103,8 +107,14 @@ def _cmd_probe(args) -> int:
 
 def _probe_binary(config: Config) -> int:
     def attach(base_url, token):
+        # One client per attempt (the manager retries every 50ms until
+        # the child listens); close each so its connection pool does
+        # not outlive the attempt.
         client = DosboxClient(base_url, token)
-        return client.get("/api/v1/dosbox/info")
+        try:
+            return client.get("/api/v1/dosbox/info")
+        finally:
+            client.close()
 
     manager = InstanceManager(config, attach=attach)
     try:

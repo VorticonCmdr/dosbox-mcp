@@ -15,6 +15,9 @@ from urllib.parse import urlparse
 import tomlkit
 from platformdirs import user_config_dir
 
+# protocol.py imports nothing from this package, so no import cycle.
+from .protocol import BRIDGE_PROTOCOL, parse_version
+
 _LOOPBACK_NAMES = {"localhost"}
 
 MODES = ("observe", "interact", "full")
@@ -139,17 +142,30 @@ def resolved_token_path(token_file: Path | None = None) -> Path:
 
 def read_token_file(path: Path) -> str | None:
     """The token stored in exactly `path` (stripped), or None when the
-    file does not exist. No env var lookup - see read_token for that."""
+    file does not exist or holds only whitespace. No env var lookup -
+    see read_token for that.
+
+    An empty file counts as no token rather than "": every caller tests
+    `token is None` to decide whether to send an Authorization header,
+    and "" would go out as a bare "Bearer " the engine can only reject.
+    """
     if path.is_file():
-        return path.read_text(encoding="utf-8").strip()
+        return path.read_text(encoding="utf-8").strip() or None
     return None
+
+
+def env_api_token() -> str | None:
+    """DOSBOX_API_TOKEN (stripped), or None when unset, empty or
+    whitespace-only - the same "no token" rule read_token_file applies."""
+    return (os.environ.get("DOSBOX_API_TOKEN") or "").strip() or None
 
 
 def read_token(token_file: Path | None = None) -> str | None:
     """Token from DOSBOX_API_TOKEN, else the given file, else
     DOSBOX_TOKEN_FILE, else the default token file. Returns None if no
-    token is available (dosbox not running yet)."""
-    env = os.environ.get("DOSBOX_API_TOKEN")
+    token is available (dosbox not running yet) - never "", see
+    read_token_file."""
+    env = env_api_token()
     if env:
         return env
     return read_token_file(resolved_token_path(token_file))
@@ -176,6 +192,15 @@ def _validate_mode(value: object) -> str:
 def _validate_protocol(value: object) -> str:
     _require(isinstance(value, str) and bool(_PROTOCOL_RE.match(value)),
              f'protocol pin must be "major.minor" (e.g. "1.0"), got {value!r}')
+    # A pin can only lower the bridge's side (protocol.effective_version):
+    # one above what this bridge implements would be saved fine and then
+    # fail every later connect, so refuse it here instead.
+    major, minor = parse_version(value)
+    bridge_major, bridge_minor = parse_version(BRIDGE_PROTOCOL)
+    _require(major == bridge_major and minor <= bridge_minor,
+             f"protocol pin {value!r} is not one this bridge can speak - "
+             f"it implements {BRIDGE_PROTOCOL}, so a pin must be "
+             f'"{bridge_major}.0" through "{BRIDGE_PROTOCOL}"')
     return value
 
 
@@ -202,6 +227,17 @@ def _validate_path(key: str):
 # so rejecting here at config-load time gives a loud error instead.
 _MAX_POLICY_ENTRIES = 5
 
+# The engine's policy file has no quoting or escaping
+# (ParsePolicyConfig/ParsePathList, src/dos/programs/mount_policy.cpp):
+# entries are split on ';', lines on newlines, each entry is trimmed of
+# spaces/tabs, and these substrings are replaced with an env var's value
+# (HOME is the spawn's own state dir). An entry containing any of them
+# would silently reach the engine as something else. '#' is harmless -
+# only a line *starting* with it is a comment, and each written line
+# starts with the key.
+_POLICY_UNSAFE_CHARS = (";", "\n", "\r", "\0")
+_POLICY_ENV_TOKENS = ("$XDG_DATA_HOME", "%USERPROFILE%", "$HOME")
+
 
 def _validate_path_list(key: str):
     def check(value: object) -> list[Path]:
@@ -214,6 +250,24 @@ def _validate_path_list(key: str):
         for item in value:
             _require(isinstance(item, str) and item != "",
                      f"{key} entries must be non-empty strings, got {item!r}")
+            # Not _require(): its message is built eagerly, and these
+            # name the offending character only when there is one.
+            for char in _POLICY_UNSAFE_CHARS:
+                if char in item:
+                    raise ValueError(
+                        f"{key} entry {item!r} contains {char!r}, which the "
+                        f"engine's mount policy format cannot represent (no "
+                        f"escaping) - use a directory whose path avoids it")
+            _require(item == item.strip(),
+                     f"{key} entry {item!r} has leading or trailing "
+                     f"whitespace, which the engine strips - use a "
+                     f"directory whose path avoids it")
+            for token in _POLICY_ENV_TOKENS:
+                if token in item:
+                    raise ValueError(
+                        f"{key} entry {item!r} contains {token!r}, which the "
+                        f"engine expands as an env var - write the literal "
+                        f"absolute path instead")
             path = Path(item)
             # Deliberately NOT expanded: these entries are written
             # verbatim into the engine's own config as its mount
@@ -273,7 +327,7 @@ def _read_toml(path: Path) -> dict:
         return {}
     try:
         raw = tomllib.loads(path.read_text(encoding="utf-8"))
-    except tomllib.TOMLDecodeError as e:
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as e:
         raise ValueError(f"malformed config {path}: {e}") from e
     unknown = sorted(set(raw) - set(_TOML_KEYS))
     if unknown:
@@ -281,7 +335,11 @@ def _read_toml(path: Path) -> dict:
             f"unknown key(s) in {path}: {', '.join(unknown)} "
             f"(known: {', '.join(sorted(_TOML_KEYS))})"
         )
-    return {key: _TOML_KEYS[key](value) for key, value in raw.items()}
+    try:
+        return {key: _TOML_KEYS[key](value) for key, value in raw.items()}
+    except ValueError as e:
+        # The validator's message names the key; add which file it is in.
+        raise ValueError(f"invalid config {path}: {e}") from e
 
 
 @dataclass
@@ -451,7 +509,13 @@ def update_config_file(path: Path, changes: dict,
         _TOML_KEYS[key](value)
 
     if path.is_file():
-        doc = tomlkit.parse(path.read_text(encoding="utf-8"))
+        try:
+            doc = tomlkit.parse(path.read_text(encoding="utf-8"))
+        except ValueError as e:
+            # tomlkit's ParseError and UnicodeDecodeError are both
+            # ValueErrors already; re-raised so the message names the
+            # file the caller would need to fix.
+            raise ValueError(f"malformed config {path}: {e}") from e
     else:
         doc = tomlkit.document()
     for key, value in changes.items():

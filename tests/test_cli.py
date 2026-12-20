@@ -6,6 +6,7 @@ import httpx
 import pytest
 
 from dosbox_mcp import cli
+from dosbox_mcp.config import Config
 from dosbox_mcp.connection import Connection
 
 
@@ -108,3 +109,76 @@ def test_default_command_serves(monkeypatch):
     monkeypatch.setattr(cli, "_serve", lambda: called.append(True) or 0)
     assert cli.main([]) == 0
     assert called == [True]
+
+
+class TestConfigErrors:
+    """A malformed config file is reported as its one-line message with
+    exit status 2 - by every command, not only probe."""
+
+    def test_setup_print_reports_malformed(self, config_path, capsys):
+        config_path.write_text("port = = 1\n", encoding="utf-8")
+        assert cli.main(["setup"]) == 2
+        err = capsys.readouterr().err
+        assert "malformed config" in err and "Traceback" not in err
+
+    def test_setup_write_reports_malformed(self, config_path, capsys):
+        config_path.write_text("port = = 1\n", encoding="utf-8")
+        assert cli.main(["setup", "--port", "9000"]) == 2
+        err = capsys.readouterr().err
+        assert "malformed config" in err and str(config_path) in err
+        assert config_path.read_text(encoding="utf-8") == "port = = 1\n"
+
+    def test_setup_rejects_unspeakable_protocol_pin(self, config_path, capsys):
+        assert cli.main(["setup", "--protocol", "1.99"]) == 2
+        assert "1.99" in capsys.readouterr().err
+        assert not config_path.exists()
+
+    def test_server_startup_reports_invalid_config(self, config_path, capsys,
+                                                   monkeypatch):
+        from dosbox_mcp import server
+
+        config_path.write_text('mode = "god"\n', encoding="utf-8")
+        ran = []
+        monkeypatch.setattr(server.asyncio, "run", lambda coro: ran.append(coro))
+        with pytest.raises(SystemExit) as excinfo:
+            server.main()
+        assert excinfo.value.code == 2
+        assert ran == []
+        err = capsys.readouterr().err
+        assert "mode must be one of" in err and str(config_path) in err
+
+
+def test_probe_binary_closes_each_client(monkeypatch):
+    closed, made = [], []
+
+    class FakeClient:
+        def __init__(self, base_url, token):
+            made.append(self)
+
+        def get(self, path):
+            if len(made) < 3:
+                raise httpx.ConnectError("not yet")
+            return {"version": "x"}
+
+        def close(self):
+            closed.append(self)
+
+    class FakeManager:
+        def __init__(self, config, attach):
+            self._attach = attach
+
+        def start(self):
+            for _ in range(3):
+                try:
+                    return self._attach("http://127.0.0.1:8386", "t")
+                except httpx.ConnectError:
+                    continue
+
+        def stop(self):
+            pass
+
+    monkeypatch.setattr(cli, "DosboxClient", FakeClient)
+    monkeypatch.setattr(cli, "InstanceManager", FakeManager)
+    config = Config(base_url="http://127.0.0.1:8386", binary="/x/dosbox")
+    assert cli._probe_binary(config) == 0
+    assert len(made) == 3 and closed == made

@@ -252,6 +252,25 @@ class TestSetup:
         assert _is_error(result)
         assert "out of range" in _text(result)
 
+    @pytest.mark.parametrize("pin", ["1.99", "2.0"])
+    def test_setup_rejects_pin_the_bridge_cannot_speak(self, pin, tmp_path,
+                                                       monkeypatch):
+        path = tmp_path / "c.toml"
+        monkeypatch.setenv("DOSBOX_MCP_CONFIG", str(path))
+        result = _setup({"protocol": pin})
+        assert _is_error(result)
+        assert pin in _text(result)
+        assert not path.exists()
+
+    def test_setup_on_malformed_file_is_an_error_result(self, tmp_path,
+                                                        monkeypatch):
+        path = tmp_path / "c.toml"
+        path.write_text("port = = 1\n", encoding="utf-8")
+        monkeypatch.setenv("DOSBOX_MCP_CONFIG", str(path))
+        result = _setup({"port": 9000})
+        assert _is_error(result)
+        assert "malformed config" in _text(result)
+
 
 class TestSwagger:
     def test_digest_counts_and_flags_unknown_routes(self):

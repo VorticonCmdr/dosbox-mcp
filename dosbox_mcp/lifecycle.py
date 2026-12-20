@@ -26,6 +26,7 @@ import threading
 import time
 from collections import deque
 from pathlib import Path
+from urllib.parse import urlparse
 
 from .config import Config, engine_config_dir
 
@@ -34,6 +35,9 @@ log = logging.getLogger(__name__)
 _TRUNCATION_MARK = "..."
 _STOP_GRACE_SECONDS = 5.0
 _POLL_INTERVAL = 0.05
+# Hosts a spawned instance answers on: it always binds 127.0.0.1
+# (build_argv never sets a bind address), and these all reach it.
+_SPAWN_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
 class LifecycleError(Exception):
@@ -197,6 +201,30 @@ class InstanceManager:
             "[webserver]\n" + "\n".join(lines) + "\n", encoding="utf-8"
         )
 
+    def _check_attach_target(self) -> None:
+        """Refuse to spawn when base_url (the attach target) is not the
+        address the child will listen on. The child always gets plain
+        http on 127.0.0.1:`port`, but DOSBOX_API_URL overrides base_url
+        independently of `port` - a mismatch would spawn a child and
+        then retry the attach against the wrong address until the
+        deadline, with nothing in the error pointing at the cause."""
+        url = self._config.base_url
+        parsed = urlparse(url)
+        try:
+            port = parsed.port or (80 if parsed.scheme == "http" else None)
+        except ValueError:
+            port = None
+        if (parsed.scheme == "http" and parsed.hostname in _SPAWN_HOSTS
+                and port == self._config.port
+                and parsed.path.rstrip("/") == ""):
+            return
+        raise LifecycleError(
+            f"attach URL {url} does not match the spawn target "
+            f"http://127.0.0.1:{self._config.port} (config `port` "
+            f"{self._config.port}) - a spawned instance only listens "
+            f"there. Unset DOSBOX_API_URL, or make it match `port`."
+        )
+
     def _reload_config(self) -> None:
         """Re-read the config file and update the shared config object
         in place (it is the same object the connection reads base_url
@@ -227,6 +255,9 @@ class InstanceManager:
             self._reap_exited()
             self._reload_config()
             argv = self.build_argv()
+            # After the reload: base_url and port both come fresh from
+            # it, and DOSBOX_API_URL may disagree with a just-changed port.
+            self._check_attach_target()
 
             self._state_dir = Path(tempfile.mkdtemp(prefix="dosbox-mcp-"))
             try:

@@ -364,6 +364,29 @@ class TestInputSequenceSchema:
         assert self._validates(
             {"events": [{"type": "key", "key": "KBD_a", "delay_ms": 1000}]})
 
+    def test_key_event_without_key_does_not_validate(self):
+        # The engine defaults a missing 'key' to KBD_NONE and accepts
+        # the event as a silent no-op; the schema refuses it instead.
+        assert not self._validates({"events": [{"type": "key"}]})
+        assert not self._validates({"events": [{}]})
+        assert not self._validates({"events": [{"pressed": True}]})
+
+    def test_key_event_with_type_omitted_validates(self):
+        assert self._validates({"events": [{"key": "KBD_a"}]})
+        assert self._validates(
+            {"events": [{"key": "KBD_a", "pressed": False, "delay_ms": 50}]})
+
+    def test_mouse_events_still_validate(self):
+        assert self._validates({"events": [
+            {"type": "mouse_move", "x_rel": 3, "y_rel": -1},
+            {"type": "mouse_button", "button": "left", "pressed": True},
+            {"type": "mouse_button", "button": "left", "pressed": False},
+            {"type": "mouse_wheel", "delta": -1},
+        ]})
+
+    def test_empty_events_array_does_not_validate(self):
+        assert not self._validates({"events": []})
+
     def test_recording_name_pattern_matches_the_engine(self):
         assert not self._validates({"recording": "my recording!"})
         assert self._validates({"recording": "my-recording_1"})
@@ -719,8 +742,11 @@ def test_session_info_never_reveals_the_token_value(monkeypatch, tmp_path):
 
     monkeypatch.setenv("DOSBOX_API_TOKEN", "a" * 64)
 
+    from dosbox_mcp.config import Config
+
     class _FakeConn:
         base_url = "http://127.0.0.1:8386"
+        config = Config(base_url=base_url)
 
     result = _session_info(_FakeConn())
     import json as _json
@@ -737,8 +763,11 @@ def test_session_info_without_token(monkeypatch, tmp_path):
     # Point the token file lookup at an empty directory
     monkeypatch.setenv("DOSBOX_TOKEN_FILE", str(tmp_path / "no_token"))
 
+    from dosbox_mcp.config import Config
+
     class _FakeConn:
         base_url = "http://127.0.0.1:8386"
+        config = Config(base_url=base_url)
 
     result = _session_info(_FakeConn())
     import json as _json
@@ -832,7 +861,7 @@ from dosbox_mcp.config import Config
 from dosbox_mcp.lifecycle import InstanceManager
 from dosbox_mcp.server import _install_signal_shutdown
 
-config = Config(base_url="http://127.0.0.1:1", binary=sys.argv[1])
+config = Config(base_url="http://127.0.0.1:1", port=1, binary=sys.argv[1])
 manager = InstanceManager(config, attach=lambda base_url, token: {})
 manager.start(deadline_seconds=5.0)
 _install_signal_shutdown(manager)

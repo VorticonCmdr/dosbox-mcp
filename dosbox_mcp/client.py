@@ -43,7 +43,9 @@ class DosboxClient:
         headers = {"X-Client": "mcp"}
         # token None: an engine running with webserver_require_auth=false
         # (see Connection._try_connect); no Authorization header at all.
-        if token is not None:
+        # "" is treated the same (config.read_token already normalises
+        # it to None) - a bare "Bearer " could only ever be rejected.
+        if token:
             headers["Authorization"] = f"Bearer {token}"
         self._client = httpx.Client(
             headers=headers,

@@ -5,6 +5,8 @@
 import json
 from urllib.parse import quote, urlencode
 
+from ..connection import to_error_result
+
 # Mirrors the engine's own constants (src/webserver/input.h), surfaced
 # at runtime via capabilities.input.limits - duplicated here because
 # schemas are built once at server startup, before any connection (and
@@ -130,7 +132,9 @@ _TYPE_SPECIFIC_PROPS = {
 }
 
 
-def _event_branch(type_name, *, type_required, dependent_required=None):
+def _event_branch(type_name, *, type_required, required=(),
+                  dependent_required=None):
+    required = (["type"] if type_required else []) + list(required)
     branch = {
         "type": "object",
         "properties": {
@@ -146,7 +150,7 @@ def _event_branch(type_name, *, type_required, dependent_required=None):
             **_TYPE_SPECIFIC_PROPS[type_name],
         },
         "additionalProperties": False,
-        **({"required": ["type"]} if type_required else {}),
+        **({"required": required} if required else {}),
     }
     if dependent_required:
         branch["dependentRequired"] = dependent_required
@@ -158,8 +162,17 @@ def _event_branch(type_name, *, type_required, dependent_required=None):
 # required - the other three must name themselves explicitly, which is
 # also what stops an event from accidentally satisfying more than one
 # branch (oneOf requires exactly one match).
+#
+# 'key' itself is required on a key event even though the engine
+# would accept one without it: it falls back to jev.value("key",
+# "KBD_NONE"), a valid name that presses nothing, so a keyless event -
+# or a bare {} / {"pressed": true}, which would otherwise match this
+# branch - is armed and "dispatched" as a silent no-op. Requiring it
+# only narrows this one branch (the other three are still kept apart
+# by their required 'type' enum), so no event that used to match
+# exactly one branch can now match two.
 _EVENT_ONE_OF = [
-    _event_branch("key", type_required=False),
+    _event_branch("key", type_required=False, required=["key"]),
     _event_branch(
         "mouse_move",
         type_required=True,
@@ -275,6 +288,10 @@ def register(server, client, add_tool, feature=None):
                 },
                 "events": {
                     "type": "array",
+                    # The engine schedules an empty array as a
+                    # successful no-op (events_scheduled: 0) - almost
+                    # certainly a caller mistake, not a request.
+                    "minItems": 1,
                     "maxItems": MAX_INPUT_EVENTS,
                     "description": (
                         "Input events, dispatched in order on one timeline."
@@ -533,6 +550,17 @@ def _input_key(client, args):
 
 def _input_sequence(client, args):
     import mcp.types as types
+    # Exactly one of events/recording. Checked here rather than as a
+    # top-level oneOf in the schema: some MCP clients mishandle
+    # oneOf/anyOf at the top of a tool's inputSchema, which must stay a
+    # plain type:object with properties. The engine would reject both
+    # (400) and neither (400) too, but only after a round trip and
+    # with a message that doesn't name this tool's fields as a pair.
+    if ("events" in args) == ("recording" in args):
+        return to_error_result(
+            "provide exactly one of 'events' (inline events) or "
+            "'recording' (a stored recording's name)",
+            tool="input_sequence", code="invalid_argument")
     body = {}
     if "events" in args:
         body["events"] = args["events"]

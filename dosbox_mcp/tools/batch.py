@@ -89,9 +89,19 @@ _OP_ONE_OF = [
             },
             "expected": {
                 "type": "string",
+                # The engine compares exactly len(expected) bytes, so
+                # an empty 'expected' compares nothing and always
+                # matches - a compare-and-swap silently turned into an
+                # unconditional write (same trap mem_write's own
+                # 'expected' rejects). Use a mem_write op for that.
+                # 'data' stays unconstrained: an empty 'data' with a
+                # non-empty 'expected' is a meaningful compare-only
+                # guard (a conflict still aborts the batch).
+                "minLength": 1,
                 "description": (
                     "Base64-encoded bytes the address must currently "
-                    "hold for the write to happen."
+                    "hold for the write to happen (at least 1 byte; "
+                    "use mem_write for an unconditional write)."
                 ),
             },
         },

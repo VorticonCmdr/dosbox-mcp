@@ -64,14 +64,25 @@ def test_input_sequence_forwards_recording_not_events():
     assert client.last_kwargs["json"] == {"recording": "install-run-1"}
 
 
-def test_input_sequence_forwards_both_when_both_given():
-    # The bridge is a thin pass-through here - the engine is the one
-    # that rejects the conflict (400), not this handler.
-    client = _FakeClient({"error": "conflict"})
+def test_input_sequence_refuses_both_events_and_recording():
+    client = _FakeClient({"status": "ok"})
 
-    _input_sequence(client, {"events": [], "recording": "x"})
+    result = _input_sequence(
+        client, {"events": [{"key": "KBD_a"}], "recording": "x"})
 
-    assert client.last_kwargs["json"] == {"events": [], "recording": "x"}
+    assert result.isError
+    assert "exactly one" in result.content[0].text
+    assert client.last_method is None
+
+
+def test_input_sequence_refuses_neither_events_nor_recording():
+    client = _FakeClient({"status": "ok"})
+
+    result = _input_sequence(client, {})
+
+    assert result.isError
+    assert "exactly one" in result.content[0].text
+    assert client.last_method is None
 
 
 def test_input_type_posts_text_to_the_type_route():

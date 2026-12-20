@@ -604,3 +604,67 @@ class TestShutdown:
         _wait_until_exited(manager)
         manager.shutdown()
         assert not state_dir.exists()
+
+
+class TestAttachTargetMatchesSpawn:
+    """DOSBOX_API_URL overrides base_url independently of `port`; the
+    child always listens on plain http 127.0.0.1:`port`. A mismatch is
+    refused before anything is spawned instead of timing out the attach."""
+
+    @pytest.mark.parametrize("url", [
+        "http://127.0.0.1:9999",
+        "https://127.0.0.1:8386",
+        "http://127.0.0.2:8386",
+        "http://127.0.0.1:8386/prefix",
+    ])
+    def test_mismatch_refused_before_spawn(self, url, fake_engine, tmp_path):
+        config = _config(binary=fake_engine)
+        config.base_url = url
+        calls = []
+        manager = InstanceManager(config, attach=_ok_attach(calls))
+        with pytest.raises(LifecycleError) as excinfo:
+            manager.start(deadline_seconds=5.0)
+        message = str(excinfo.value)
+        assert url in message and "8386" in message
+        assert "DOSBOX_API_URL" in message
+        assert not manager.running and calls == []
+        assert not (tmp_path / "env_dump.json").exists()
+
+    @pytest.mark.parametrize("url", [
+        "http://127.0.0.1:8386", "http://localhost:8386/",
+        "http://[::1]:8386",
+    ])
+    def test_matching_spellings_accepted(self, url, fake_engine):
+        config = _config(binary=fake_engine)
+        config.base_url = url
+        manager = InstanceManager(config, attach=_ok_attach([]))
+        try:
+            manager.start(deadline_seconds=5.0)
+        finally:
+            if manager.running:
+                manager.stop()
+
+    def test_checked_after_reload(self, fake_engine):
+        # The reload copies both base_url and port: an env URL still
+        # pinned to the old port disagrees with a port just changed by
+        # bridge_setup.
+        shared = _config(binary=fake_engine)
+        fresh = _config(binary=fake_engine, port=9123)
+        fresh.base_url = "http://127.0.0.1:8386"
+        manager = InstanceManager(shared, attach=_ok_attach([]),
+                                  reload=lambda: fresh)
+        with pytest.raises(LifecycleError, match="9123"):
+            manager.start(deadline_seconds=5.0)
+        assert not manager.running
+
+
+def test_policy_config_written_verbatim(tmp_path):
+    # Entries that pass validation land in the engine's format unchanged.
+    d = tmp_path / "my #1 games"
+    d.mkdir()
+    config = _config(mount_allowed_bases=[d])
+    manager = InstanceManager(config, attach=_ok_attach([]))
+    state = tmp_path / "state"
+    manager._write_policy_config(state)
+    text = (engine_config_dir(state) / "dosbox-automation.conf").read_text()
+    assert f"mount_allowed_bases = {d}\n" in text

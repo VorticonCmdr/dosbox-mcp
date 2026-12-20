@@ -297,7 +297,9 @@ def register(server, conn, add_tool, manager, mode):
                 "mute": {"type": "boolean",
                          "description": "Spawn without sound output."},
                 "protocol": {"type": "string",
-                             "description": 'Protocol pin, "major.minor".'},
+                             "description": 'Protocol pin, "major.minor", '
+                                            f'at most "{BRIDGE_PROTOCOL}" (what '
+                                            'this bridge implements).'},
             },
         },
         handler=lambda args: _setup(args),

@@ -203,3 +203,17 @@ def test_omitted_timeout_does_not_pass_none_to_httpx():
     timeout = seen["extensions"].get("timeout")
     if timeout is not None:
         assert timeout.get("read") == 30.0
+
+
+@pytest.mark.parametrize("token", [None, ""])
+def test_no_or_empty_token_sends_no_authorization(token):
+    seen = {}
+
+    def handler(request):
+        seen["auth"] = request.headers.get("authorization")
+        return httpx.Response(200, json={})
+
+    client = DosboxClient("http://127.0.0.1:8386", token,
+                          transport=httpx.MockTransport(handler))
+    client.get("/api/v1/status")
+    assert seen["auth"] is None

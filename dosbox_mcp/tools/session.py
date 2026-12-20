@@ -124,12 +124,14 @@ def _token_source(config) -> tuple[str | None, str | None, object]:
     rewritten since startup (the remembered token then no longer exists
     anywhere a shell can read it, which is exactly what matters here).
     """
-    import os
-
-    from dosbox_mcp.config import read_token_file, resolved_token_path
+    from dosbox_mcp.config import (
+        env_api_token,
+        read_token_file,
+        resolved_token_path,
+    )
 
     token_path = resolved_token_path(config.token_file)
-    env_token = os.environ.get("DOSBOX_API_TOKEN") or None
+    env_token = env_api_token()
     try:
         file_token = read_token_file(token_path)
     except OSError:
@@ -156,13 +158,8 @@ def _session_info(client):
     import mcp.types as types
 
     # `client` is the Connection; its config holds the token actually
-    # in use, the configured token_file and webserver_require_auth. A
-    # caller without one (a bare test double exposing only base_url)
-    # gets the plain defaults: no remembered token, default lookup.
-    config = getattr(client, "config", None)
-    if config is None:
-        from dosbox_mcp.config import Config
-        config = Config(base_url=client.base_url)
+    # in use, the configured token_file and webserver_require_auth.
+    config = client.config
     base_url = client.base_url
     status_url = shlex.quote(f"{base_url}/api/v1/status")
     token, source, token_path = _token_source(config)

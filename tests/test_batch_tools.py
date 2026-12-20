@@ -146,6 +146,19 @@ def test_schema_rejects_mem_cas_without_expected():
         jsonschema.validate({"ops": [op]}, _schema())
 
 
+def test_schema_rejects_mem_cas_with_an_empty_expected():
+    # The engine compares len(expected) bytes: an empty one always
+    # matches, turning the CAS into an unconditional write.
+    op = {"op": "mem_cas", "offset": 0, "data": "AA==", "expected": ""}
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate({"ops": [op]}, _schema())
+
+
+def test_schema_accepts_mem_cas_with_empty_data_as_a_compare_only_guard():
+    op = {"op": "mem_cas", "offset": 0, "data": "", "expected": "AA=="}
+    jsonschema.validate({"ops": [op]}, _schema())
+
+
 def test_schema_accepts_a_segment_register_value_above_0xffff():
     # Intentional, not an oversight: the engine rejects a segment
     # register value over 0xFFFF (verified in

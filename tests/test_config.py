@@ -14,10 +14,13 @@ from dosbox_mcp.config import (
     default_ghidra_map_path,
     default_token_path,
     engine_config_dir,
+    read_token,
+    read_token_file,
     update_config_file,
     validate_base_url,
     write_config_template,
 )
+from dosbox_mcp.protocol import BRIDGE_PROTOCOL
 
 
 @pytest.mark.parametrize("url", [
@@ -453,3 +456,96 @@ class TestTildeExpansion:
         (home / "games").mkdir()
         with pytest.raises(ValueError, match="starts with ~"):
             self._load(tmp_path, monkeypatch, f'{key} = ["~/games"]\n')
+
+
+class TestProtocolPinRange:
+    """A pin can only lower the bridge's side of the negotiation; one
+    the bridge cannot speak used to be saved and then fail every later
+    connect in protocol.effective_version."""
+
+    @pytest.mark.parametrize("pin", ["1.0", BRIDGE_PROTOCOL])
+    def test_pin_within_range_accepted(self, pin, tmp_path):
+        path = tmp_path / "config.toml"
+        update_config_file(path, {"protocol": pin}, tool_facing=True)
+        assert Config.load(path).protocol == pin
+
+    @pytest.mark.parametrize("pin", ["1.99", "2.0", "0.9"])
+    def test_pin_beyond_bridge_rejected_at_write(self, pin, tmp_path):
+        path = tmp_path / "config.toml"
+        with pytest.raises(ValueError, match=BRIDGE_PROTOCOL):
+            update_config_file(path, {"protocol": pin}, tool_facing=True)
+        assert not path.exists()
+
+    def test_pin_beyond_bridge_rejected_at_load_naming_file(self, tmp_path):
+        path = tmp_path / "config.toml"
+        path.write_text('protocol = "1.99"\n', encoding="utf-8")
+        with pytest.raises(ValueError) as excinfo:
+            Config.load(path)
+        assert str(path) in str(excinfo.value)
+        assert "protocol pin '1.99'" in str(excinfo.value)
+
+
+class TestMountPolicyUnrepresentable:
+    """The engine's policy file has no escaping: these entries would
+    reach it as something other than what the operator wrote."""
+
+    @pytest.mark.parametrize("name", ["a;b", "trailing ", "trailing\t",
+                                      "has$HOME", "has%USERPROFILE%"])
+    def test_rejected(self, name, tmp_path):
+        d = tmp_path / name
+        d.mkdir()
+        with pytest.raises(ValueError, match=r"mount_allowed_bases entry"):
+            update_config_file(tmp_path / "config.toml",
+                               {"mount_allowed_bases": [str(d)]})
+
+    def test_leading_whitespace_rejected(self, tmp_path):
+        with pytest.raises(ValueError, match="whitespace"):
+            update_config_file(tmp_path / "config.toml",
+                               {"mount_allowed_bases": [" " + str(tmp_path)]})
+
+    def test_newline_rejected(self, tmp_path):
+        d = tmp_path / "a\nb"
+        d.mkdir()
+        with pytest.raises(ValueError, match=r"'\\n'"):
+            update_config_file(tmp_path / "config.toml",
+                               {"mount_allowed_image_roots": [str(d)]})
+
+    def test_hash_and_inner_space_are_fine(self, tmp_path):
+        # '#' only comments a line that starts with it, and the engine
+        # trims only the ends of an entry.
+        d = tmp_path / "my #1 games"
+        d.mkdir()
+        path = tmp_path / "config.toml"
+        update_config_file(path, {"mount_allowed_bases": [str(d)]})
+        assert Config.load(path).mount_allowed_bases == [d]
+
+
+class TestEmptyTokenIsNoToken:
+    def test_empty_token_file(self, tmp_path):
+        tok = tmp_path / "tok"
+        tok.write_text("  \n", encoding="utf-8")
+        assert read_token_file(tok) is None
+        assert read_token(tok) is None
+
+    def test_whitespace_env_token_falls_through_to_file(self, tmp_path,
+                                                        monkeypatch):
+        tok = tmp_path / "tok"
+        tok.write_text("from-file\n", encoding="utf-8")
+        monkeypatch.setenv("DOSBOX_API_TOKEN", "   ")
+        assert read_token(tok) == "from-file"
+
+    def test_config_load_sees_none(self, tmp_path, monkeypatch):
+        tok = tmp_path / "tok"
+        tok.write_text("", encoding="utf-8")
+        monkeypatch.setenv("DOSBOX_TOKEN_FILE", str(tok))
+        monkeypatch.setenv("DOSBOX_API_TOKEN", " ")
+        assert Config.load().token is None
+
+
+def test_update_on_malformed_file_names_the_file(tmp_path):
+    path = tmp_path / "config.toml"
+    path.write_text("port = = 1\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="malformed config") as excinfo:
+        update_config_file(path, {"port": 9000})
+    assert str(path) in str(excinfo.value)
+    assert path.read_text(encoding="utf-8") == "port = = 1\n"
