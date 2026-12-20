@@ -251,3 +251,39 @@ class TestMakeAnnotator:
         annotate = symbols.make_annotator(ghidra_state, symbol_state)
         assert annotate(0x2000, -1) is None
         assert annotate(0x2000, 0x100000) is None
+
+
+class TestClear:
+    def test_clear_drops_every_symbol_and_reports_how_many(self):
+        state = _fresh_state()
+        _load(state, "main at 0100:0010\nhelper at 0100:0020\n")
+        result = json.loads(symbols._clear(state)[0].text)
+        assert result == {"cleared": 2, "total_symbols": 0}
+        assert state["symbols"] == {}
+        assert state["sorted_addrs"] == []
+        assert json.loads(symbols._status(state)[0].text) == {"total_symbols": 0}
+
+    def test_clearing_an_empty_table_is_not_an_error(self):
+        result = json.loads(symbols._clear(_fresh_state())[0].text)
+        assert result == {"cleared": 0, "total_symbols": 0}
+
+    def test_annotation_returns_nothing_after_clear(self):
+        # The annotator closes over the same state dict - clear must
+        # mutate it in place, not rebind it, or annotation keeps
+        # reading the old table.
+        ghidra_state = TestMakeAnnotator()._anchored_ghidra_state()
+        symbol_state = _fresh_state()
+        _load(symbol_state, "entry at 0x10\n")
+        annotate = symbols.make_annotator(ghidra_state, symbol_state)
+        assert annotate(0x2000, 0x10) == "entry"
+        symbols._clear(symbol_state)
+        assert annotate(0x2000, 0x10) is None
+        assert annotate(0x2000, 0x30) is None
+
+    def test_a_load_after_clear_starts_fresh(self):
+        state = _fresh_state()
+        _load(state, "old_prog_main at 0x10\n")
+        symbols._clear(state)
+        result = _load(state, "new_prog_main at 0x20\n")
+        assert result["total_symbols"] == 1
+        assert state["symbols"] == {0x20: "new_prog_main"}

@@ -36,11 +36,11 @@ from .tools import bridge, session, screen, input as input_tools, memory, freeze
 # Only "read" and "mutate_host" get an unconditional pass; every other
 # tool declares its own interact_ok (default False - full-only) instead
 # of being approximated by which named group it happened to be filed
-# under. This is a deliberate behavior-preserving refactor (3.1): every
-# interact_ok value below reproduces the pre-3.1 group-based table
-# exactly (input/media/script/bridge groups were interact-eligible;
-# everything else wasn't) - see docs/mcp-plan.md item 3.1 for why this
-# item does not also change *which* tools are interact-eligible.
+# under. Interact-eligible today: input and input recording, video
+# capture, drive_swap, script_stop, and the bridge lifecycle tools.
+# script_load/script_start (Lua can write guest memory), drive_mount
+# (exposes a host directory) and mount_lock (irreversible) are
+# full-only, as is port_read (a port read has side effects).
 RISK_LEVELS = ("read", "mutate_guest", "mutate_host", "destructive", "lifecycle")
 
 
@@ -124,12 +124,13 @@ def build_server(conn, mode: str = "full", manager=None):
     media.register_drive(server, conn, add_tool, feature="drive")
 
     input_tools.register(server, conn, add_tool, feature="input")
-    # debug_map_set_base/to_live/to_ghidra/status are pure client-side
-    # arithmetic - no engine call, so feature=None (they used to be
-    # gated behind feature="debugger", which made all four permanently
-    # refuse on a stock non-debugger build despite three of them never
-    # touching the engine at all) and risk="mutate_host"/"read" mean
-    # set_base's own local-state mutation survives observe mode too
+    # debug_map_set_base/delete/to_live/to_ghidra/status (and
+    # debug_symbols_load/clear/status) are pure client-side bookkeeping
+    # - no engine call, so feature=None (the map tools used to be
+    # gated behind feature="debugger", which made them permanently
+    # refuse on a stock non-debugger build despite never touching the
+    # engine at all) and risk="mutate_host"/"read" mean set_base's and
+    # delete's own local-state mutation survives observe mode too
     # (see RISK_LEVELS above). debug_map_auto is registered separately
     # (register_auto) and classified risk="mutate_guest" instead, even
     # though its own write is purely local too: it reads live engine

@@ -53,8 +53,12 @@ you choose what the agent may do at all.
 | mode | the agent gets |
 |---|---|
 | observe | read-only tools: look, never touch |
-| interact | plus keyboard, video capture, scripts, instance lifecycle |
-| full | plus memory writes, freezes, port IO, register writes (default) |
+| interact | plus keyboard and mouse, input recording, video capture, disk-image swapping, instance lifecycle |
+| full | plus memory writes, freezes, port IO (reads too), register writes, debugger, Lua scripts, directory mounting, mount lock (default) |
+
+Lua scripts are `full` only because a script can read and write guest
+memory; `drive_mount` because it exposes a host directory to the guest;
+`mount_lock` because it cannot be undone while the engine runs.
 
 Tools outside the mode are not hidden behind errors - they are not
 registered at all, so the agent never sees them. The mode lives in the
@@ -233,6 +237,12 @@ worlds and tell the bridge the correspondence:
   refuses (rather than guessing) if you pass a live segment other than
   the one you anchored against - a sign you've stepped into a segment
   the mapping doesn't cover and need a fresh anchor there.
+- Switching to a different program? Ranges persist across sessions in
+  one map shared by every program, and a new range overlapping an old
+  one under a different label is refused. `debug_map_delete` (no
+  `label`) clears them all, `debug_symbols_clear` drops the previous
+  program's symbols - otherwise they keep annotating the new
+  program's addresses.
 
 Breakpoint `index` values (`debug_breakpoint_list`) are positions, not
 stable IDs - re-list before deleting by index if you've added or

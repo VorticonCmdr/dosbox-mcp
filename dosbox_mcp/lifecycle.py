@@ -44,6 +44,11 @@ class SpawnError(LifecycleError):
     pass
 
 
+class AlreadyExited(LifecycleError):
+    """stop() found the managed child already gone (it exited on its
+    own) and only released what it left behind."""
+
+
 class RingLog:
     """Bounded line buffer for child output: capped per line, in line
     count, and in total bytes, so a chatty guest cannot grow memory."""
@@ -320,7 +325,7 @@ class InstanceManager:
                 # otherwise report "managed instance stopped" for a
                 # child this call never stopped. The leftovers are
                 # released either way, so a retry is not needed.
-                raise LifecycleError(
+                raise AlreadyExited(
                     f"the managed instance (pid {pid}) had already exited "
                     f"on its own (code {code}) - released what it left "
                     "behind; bridge_logs still shows its output"

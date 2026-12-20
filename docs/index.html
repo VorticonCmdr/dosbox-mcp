@@ -236,7 +236,7 @@ claude mcp add dosbox -- uvx --from vorticoncmdr-dosbox-mcp dosbox-mcp
                 <tr><td class="mono">port</td><td class="mono">8386</td><td>Webserver port on <code>127.0.0.1</code>, used both to connect and to configure a spawned instance.</td></tr>
                 <tr><td class="mono">headless</td><td class="mono">false</td><td>Spawn without a window (SDL dummy video driver).</td></tr>
                 <tr><td class="mono">protocol</td><td class="mono">negotiates highest</td><td>Pin the bridge to a lower protocol version, e.g. <code>"1.0"</code>.</td></tr>
-                <tr><td class="mono">mode</td><td class="mono">full</td><td>Capability mode: <code>observe</code> (read-only), <code>interact</code> (+ input, video capture, scripts, lifecycle), <code>full</code> (+ memory writes, port I/O, register writes, debugger). Human-edited only.</td></tr>
+                <tr><td class="mono">mode</td><td class="mono">full</td><td>Capability mode: <code>observe</code> (read-only), <code>interact</code> (+ input, input recording, video capture, disk-image swapping, lifecycle), <code>full</code> (+ memory writes, port I/O incl. <code>port_read</code>, register writes, debugger, Lua scripts, <code>drive_mount</code>, <code>mount_lock</code>). Human-edited only.</td></tr>
                 <tr><td class="mono">token_file</td><td class="mono">engine default</td><td>Token file of an already-running instance to attach to.</td></tr>
                 <tr><td class="mono">mount_allowed_bases</td><td class="mono">empty</td><td>Up to 5 absolute host directories a spawned instance may let <code>drive_mount</code> mount. Human-edited only.</td></tr>
                 <tr><td class="mono">mount_allowed_image_roots</td><td class="mono">empty</td><td>Same mechanism for <code>drive_swap</code>'s disk-image source roots.</td></tr>
@@ -257,7 +257,7 @@ claude mcp add dosbox -- uvx --from vorticoncmdr-dosbox-mcp dosbox-mcp
     <section id="tools">
         <h2>Tools</h2>
         <p class="section-intro">
-            All 86 tools this bridge can register, extracted from every <code>add_tool(...)</code>
+            All 88 tools this bridge can register, extracted from every <code>add_tool(...)</code>
             call in <code>dosbox_mcp/tools/*.py</code> &mdash; how many an agent actually sees
             depends on <code>mode</code> and what the attached engine build supports. Read-only
             tools are safe to auto-approve.

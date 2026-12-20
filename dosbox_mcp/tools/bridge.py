@@ -16,8 +16,13 @@ from importlib import metadata
 import mcp.types as types
 
 from ..config import ToolProtectedKey, default_config_path, update_config_file
-from ..connection import NotConnected, to_error_result
-from ..lifecycle import LifecycleError
+from ..connection import (
+    CALL_ERRORS,
+    NotConnected,
+    call_error_result,
+    to_error_result,
+)
+from ..lifecycle import AlreadyExited, LifecycleError
 from ..protocol import BRIDGE_PROTOCOL, known_route_prefixes, parse_version
 
 
@@ -79,7 +84,15 @@ def _start(conn, manager):
 def _stop(conn, manager):
     try:
         manager.stop()
+    except AlreadyExited as e:
+        # The child died on its own: the connection still points at a
+        # dead engine, so drop it like a normal stop would - but keep
+        # reporting the truthful error rather than "stopped".
+        conn.detach()
+        return to_error_result(str(e), tool="bridge_stop", code="lifecycle_error")
     except LifecycleError as e:
+        # Never had a managed instance: the connection may be attached
+        # to an external instance this tool must not touch.
         return to_error_result(str(e), tool="bridge_stop", code="lifecycle_error")
     conn.detach()
     return _text("managed instance stopped")
@@ -134,11 +147,23 @@ def _known_prefixes_for(conn) -> frozenset[str]:
 
 
 def _swagger(conn):
+    # Registered unguarded, so it has to map every failure guard() would
+    # have mapped itself - a 404 from an engine without the route, a
+    # 401, a timeout or a restart used to escape as a raw exception.
     try:
         spec = conn.get("/openapi.json")
-    except NotConnected as e:
-        return to_error_result(str(e), tool="bridge_swagger", code="not_connected")
-    paths = spec.get("paths", {})
+    except CALL_ERRORS as e:
+        return call_error_result(e, tool="bridge_swagger")
+    paths = spec.get("paths", {}) if isinstance(spec, dict) else None
+    if not isinstance(paths, dict):
+        what = ("non-JSON content" if isinstance(spec, bytes)
+                else "a JSON object without a paths object"
+                if isinstance(spec, dict)
+                else f"a JSON {type(spec).__name__}")
+        return to_error_result(
+            f"/openapi.json returned {what}, not an OpenAPI document",
+            tool="bridge_swagger", code="invalid_response",
+        )
     known = _known_prefixes_for(conn)
     by_prefix: dict[str, int] = {}
     unknown = []

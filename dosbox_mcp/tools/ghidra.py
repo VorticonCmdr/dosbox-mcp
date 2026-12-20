@@ -63,6 +63,7 @@ import tempfile
 import mcp.types as types
 
 from ..config import default_ghidra_map_path
+from ..connection import to_error_result
 
 log = logging.getLogger(__name__)
 
@@ -80,11 +81,12 @@ ComCodeSegPara = 0x10
 
 
 def register(server, client, add_tool, feature=None):
-    """Registers the four pure client-side tools (set_base, to_live,
-    to_ghidra, status) - no engine call, no connection needed, safe in
-    every capability mode (see server.py's _LOCAL_ONLY_GROUPS). Returns
-    the shared range-list state for register_auto to extend, since
-    debug_map_auto reads and writes the exact same ranges these do."""
+    """Registers the five pure client-side tools (set_base, delete,
+    to_live, to_ghidra, status) - no engine call, no connection needed,
+    and declared risk="read"/"mutate_host", which server.py's
+    _mode_allows passes in every capability mode. Returns the shared
+    range-list state for register_auto to extend, since debug_map_auto
+    reads and writes the exact same ranges these do."""
     state = {"ranges": _load_ranges()}
 
     add_tool(
@@ -99,11 +101,18 @@ def register(server, client, add_tool, feature=None):
             "Re-anchoring with the same label replaces that range (its "
             "live segment after a restart, or a bad anchor); a new "
             "label adds another range, so a multi-segment .EXE can have "
-            "one range per segment. Exact for .COM programs and "
-            "single-segment .EXE programs; see debug_map_to_ghidra for "
-            "what happens outside every range's bounds. See also "
-            "debug_map_auto, which derives segment and delta from a "
-            "byte signature instead of a manual pause."
+            "one range per segment. A span overlapping a range with a "
+            "different label is refused - ranges persist across "
+            "sessions in one map shared by every program, so a range "
+            "left over from a previous program is the usual cause: "
+            "remove it with debug_map_delete (debug_map_status lists "
+            "them). Exact for .COM programs and single-segment .EXE "
+            "programs; see debug_map_to_ghidra for what happens outside "
+            "every range's bounds. See also debug_map_auto, which "
+            "derives segment and delta from a byte signature instead of "
+            "a manual pause. If the map file can't be written, the "
+            "range still applies for this session and the result "
+            "carries 'persisted': false plus a 'warning'."
         ),
         risk="mutate_host",
         title="Anchor Ghidra Mapping",
@@ -153,6 +162,40 @@ def register(server, client, add_tool, feature=None):
                          "ghidra_start", "ghidra_end", "label"],
         },
         handler=lambda args: _set_base(state, args),
+        feature=None,
+        needs_connection=False,
+    )
+
+    add_tool(
+        name="debug_map_delete",
+        description=(
+            "Remove a Ghidra <-> live address mapping range. Pass a "
+            "label to remove that one range, or omit it to clear every "
+            "range. Ranges persist across sessions in a single map "
+            "shared by every program, so clear the previous program's "
+            "ranges before mapping a new one - otherwise their spans "
+            "block (as overlaps) new ranges under different labels. "
+            "The removal is saved to disk; if the map file can't be "
+            "written it still applies for this session and the result "
+            "carries 'persisted': false plus a 'warning'. Returns the "
+            "removed ranges and how many remain."
+        ),
+        risk="mutate_host",
+        title="Delete Ghidra Mapping",
+        idempotent=True,
+        schema={
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "label": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": MaxLabelLength,
+                    "description": "Range to remove. Omit to clear all ranges.",
+                },
+            },
+        },
+        handler=lambda args: _delete(state, args),
         feature=None,
         needs_connection=False,
     )
@@ -218,7 +261,9 @@ def register(server, client, add_tool, feature=None):
             "from a previous session and needs debug_map_set_base or "
             "debug_map_auto to re-anchor it before it can translate "
             "anything - its live segment isn't safe to assume across a "
-            "restart even though its delta and label survive."
+            "restart even though its delta and label survive. Ranges "
+            "from a previous program can be removed with "
+            "debug_map_delete."
         ),
         risk="read",
         title="Ghidra Mapping Status",
@@ -235,11 +280,12 @@ def register_auto(server, client, add_tool, state, feature=None):
     """Registers debug_map_auto, the one tool in this module that talks
     to the engine (mem_scan, dos_memory_map) - takes the state register()
     already built, since it reads and writes the exact same ranges.
-    Deliberately NOT grouped with register()'s tools in server.py: unlike
-    those, its mutation is a side effect of live engine reads across up
-    to 640 KB of guest memory, not pure local bookkeeping, so it follows
-    the normal mode gate (full mode) rather than bypassing it - see
-    server.py's _LOCAL_ONLY_GROUPS comment."""
+    Deliberately NOT declared risk="mutate_host" like register()'s
+    tools: its mutation is a side effect of live engine reads across up
+    to 640 KB of guest memory, not pure local bookkeeping, so it is
+    risk="mutate_guest" and follows the normal mode gate (full mode)
+    rather than the unconditional pass - see server.py's RISK_LEVELS /
+    _mode_allows and the comment at its registration."""
     add_tool(
         name="debug_map_auto",
         description=(
@@ -262,7 +308,11 @@ def register_auto(server, client, add_tool, state, feature=None):
             "0xFFFF) - none of these guess a plausible-looking wrong "
             "answer, they all refuse outright. Same range/label "
             "semantics as debug_map_set_base - re-using a label "
-            "replaces that range. Requires full capability mode: unlike "
+            "replaces that range, an overlap with a differently-labeled "
+            "range is refused (debug_map_delete removes a stale one), "
+            "and a map file that can't be written is reported as "
+            "'persisted': false plus a 'warning'. Requires full "
+            "capability mode: unlike "
             "the other debug_map_* tools, this one reads live engine "
             "memory, not just local bookkeeping."
         ),
@@ -326,8 +376,26 @@ def register_auto(server, client, add_tool, state, feature=None):
     )
 
 
-def _error(message):
-    return [types.TextContent(type="text", text=json.dumps({"error": message}))]
+# The error codes this module's refusals carry (to_error_result's
+# `code`), kept to a small fixed set so they mean the same thing across
+# every debug_map_* tool:
+#   invalid_argument   - the caller's input is malformed or conflicts
+#                        with existing ranges (bad bounds, overlap).
+#   not_found          - the thing named doesn't exist: an unknown
+#                        label, a signature with no match, a match in
+#                        no MCB block.
+#   ambiguous          - a signature matched more than once.
+#   no_mapping         - no anchored range can answer this translation
+#                        (none covers it, it isn't re-anchored this
+#                        session, or its delta translates out of range).
+#   unsupported_layout - debug_map_auto found the bytes, but not in a
+#                        .COM-style layout it can derive a segment from.
+def _error(tool, message, code):
+    return to_error_result(message, tool=tool, code=code)
+
+
+def _ok(result):
+    return [types.TextContent(type="text", text=json.dumps(result))]
 
 
 def _validate_u16(value, name):
@@ -384,7 +452,28 @@ def _upsert_range(state, entry):
             break
     else:
         state["ranges"].append(entry)
-    _save_ranges(state["ranges"])
+
+
+def _persist(state, result):
+    """Save the ranges after a mutation, and mark `result` if that failed.
+    A save failure (read-only or full config dir) deliberately does NOT
+    roll back the in-memory change or turn the call into an error: the
+    mapping is what the caller needs right now, persistence is only a
+    convenience for the next session, and refusing would leave a
+    read-only setup with no way to map anything at all. Instead the
+    success result says plainly that it was not saved, so the caller
+    knows the next session won't see this change."""
+    try:
+        _save_ranges(state["ranges"])
+    except OSError as e:
+        log.warning("could not save ghidra map to %s: %s",
+                    default_ghidra_map_path(), e)
+        result["persisted"] = False
+        result["warning"] = (
+            f"applied for this session only - saving the map to "
+            f"{default_ghidra_map_path()} failed: {e}"
+        )
+    return result
 
 
 def _find_covering_range(state, ghidra_address):
@@ -402,15 +491,14 @@ def _set_base(state, args):
     ghidra_end = args["ghidra_end"]
     label = args["label"]
 
+    tool = "debug_map_set_base"
     err = _validate_seg_off(live_segment, live_offset)
     if err:
-        return _error(err)
-    err = _validate_range_bounds(ghidra_start, ghidra_end, ghidra_address, label)
+        return _error(tool, err, "invalid_argument")
+    err = (_validate_range_bounds(ghidra_start, ghidra_end, ghidra_address, label)
+           or _check_no_overlap(state, ghidra_start, ghidra_end, label))
     if err:
-        return _error(err)
-    err = _check_no_overlap(state, ghidra_start, ghidra_end, label)
-    if err:
-        return _error(err)
+        return _error(tool, err, "invalid_argument")
 
     entry = {
         "label": label,
@@ -420,7 +508,28 @@ def _set_base(state, args):
         "live_segment": live_segment,
     }
     _upsert_range(state, entry)
-    return [types.TextContent(type="text", text=json.dumps(entry))]
+    return _ok(_persist(state, dict(entry)))
+
+
+def _delete(state, args):
+    label = args.get("label")
+    if label is None:
+        removed = list(state["ranges"])
+        state["ranges"].clear()
+    else:
+        removed = [r for r in state["ranges"] if r["label"] == label]
+        if not removed:
+            known = ", ".join(repr(r["label"]) for r in state["ranges"]) or "none"
+            return _error(
+                "debug_map_delete",
+                f"no range labeled {label!r} (known labels: {known})",
+                "not_found",
+            )
+        state["ranges"][:] = [r for r in state["ranges"] if r["label"] != label]
+    return _ok(_persist(state, {
+        "removed": removed,
+        "remaining": len(state["ranges"]),
+    }))
 
 
 def _auto(client, state, args):
@@ -432,12 +541,11 @@ def _auto(client, state, args):
     scan_start = args.get("scan_start", 0)
     scan_end = args.get("scan_end", 0xA0000)
 
-    err = _validate_range_bounds(ghidra_start, ghidra_end, ghidra_address, label)
+    tool = "debug_map_auto"
+    err = (_validate_range_bounds(ghidra_start, ghidra_end, ghidra_address, label)
+           or _check_no_overlap(state, ghidra_start, ghidra_end, label))
     if err:
-        return _error(err)
-    err = _check_no_overlap(state, ghidra_start, ghidra_end, label)
-    if err:
-        return _error(err)
+        return _error(tool, err, "invalid_argument")
 
     scan = client.post("/api/v1/memory/scan", json={
         "pattern": pattern, "start": scan_start, "end": scan_end, "limit": 2,
@@ -445,14 +553,18 @@ def _auto(client, state, args):
     total = scan.get("total", 0)
     if total == 0:
         return _error(
+            tool,
             f"signature not found in the scanned range "
-            f"[{scan_start:#x}, {scan_end:#x})"
+            f"[{scan_start:#x}, {scan_end:#x})",
+            "not_found",
         )
     if total > 1:
         return _error(
+            tool,
             f"signature is ambiguous: {total} matches found in the "
             f"scanned range [{scan_start:#x}, {scan_end:#x}) - it isn't "
-            "selective enough to anchor a mapping on"
+            "selective enough to anchor a mapping on",
+            "ambiguous",
         )
     matched_addr = scan["matches"][0]
 
@@ -466,11 +578,13 @@ def _auto(client, state, args):
             break
     if owning_block is None:
         return _error(
+            tool,
             f"matched address {matched_addr:#x} isn't inside any block "
             "in the MCB chain - cannot derive a PSP segment for it. The "
             "chain walk caps at 1000 blocks and truncates silently past "
             "that, so a deep chain may simply not have reached the "
-            "owning block."
+            "owning block.",
+            "not_found",
         )
     # A .COM's PSP and code share one block, self-owned: the block's own
     # data segment (segment+1) equals the pspSegment it's tagged with.
@@ -486,28 +600,34 @@ def _auto(client, state, args):
     # equal for a real segment value.
     if owning_block["segment"] + 1 != owning_block["pspSegment"]:
         return _error(
+            tool,
             f"matched address {matched_addr:#x} is inside a block owned "
             f"by PSP {owning_block['pspSegment']:#x} but not that PSP's "
             "own code block (its segment isn't self-owned - likely an "
             "environment block, or free memory still carrying a stale "
-            "owner tag) - cannot derive a .COM code segment from it"
+            "owner tag) - cannot derive a .COM code segment from it",
+            "unsupported_layout",
         )
 
     live_segment = owning_block["pspSegment"] + ComCodeSegPara
     err = _validate_u16(live_segment, "derived live_segment")
     if err:
         return _error(
+            tool,
             f"{err} - pspSegment {owning_block['pspSegment']:#x} is too "
-            "high for the .COM convention this tool assumes"
+            "high for the .COM convention this tool assumes",
+            "unsupported_layout",
         )
     live_offset = matched_addr - live_segment * 16
     err = _validate_u16(live_offset, "derived live_offset")
     if err:
         return _error(
+            tool,
             f"{err} - the matched address doesn't fit the .COM "
             "convention this tool assumes (PSP segment plus 0x10 "
             "paragraphs); use debug_map_set_base with a "
-            "manually-confirmed anchor instead"
+            "manually-confirmed anchor instead",
+            "unsupported_layout",
         )
 
     entry = {
@@ -521,24 +641,30 @@ def _auto(client, state, args):
     result = dict(entry)
     result["matched_addr"] = matched_addr
     result["psp_segment"] = owning_block["pspSegment"]
-    return [types.TextContent(type="text", text=json.dumps(result))]
+    return _ok(_persist(state, result))
 
 
 def _to_live(state, args):
     ghidra_address = args["ghidra_address"]
     r = _find_covering_range(state, ghidra_address)
     if r is None:
-        return _error(f"no range covers ghidra address {ghidra_address:#x}")
+        return _error("debug_map_to_live",
+                      f"no range covers ghidra address {ghidra_address:#x}",
+                      "no_mapping")
     if r["live_segment"] is None:
         return _error(
+            "debug_map_to_live",
             f"range '{r['label']}' has no live segment yet this session "
-            "- call debug_map_set_base or debug_map_auto to re-anchor it"
+            "- call debug_map_set_base or debug_map_auto to re-anchor it",
+            "no_mapping",
         )
     offset = ghidra_address - r["delta"]
     if not (0 <= offset <= 0xFFFF):
         return _error(
+            "debug_map_to_live",
             f"translated offset {offset:#x} is outside 0x0000..0xFFFF "
-            f"for range '{r['label']}' - its delta may be stale or wrong"
+            f"for range '{r['label']}' - its delta may be stale or wrong",
+            "no_mapping",
         )
     result = {
         "segment": r["live_segment"],
@@ -546,7 +672,7 @@ def _to_live(state, args):
         "linear": r["live_segment"] * 16 + offset,
         "label": r["label"],
     }
-    return [types.TextContent(type="text", text=json.dumps(result))]
+    return _ok(result)
 
 
 def find_ghidra_address(state, live_segment, live_offset):
@@ -574,22 +700,22 @@ def _to_ghidra(state, args):
     live_offset = args["live_offset"]
     err = _validate_seg_off(live_segment, live_offset)
     if err:
-        return _error(err)
+        return _error("debug_map_to_ghidra", err, "invalid_argument")
 
     ghidra_address, label = find_ghidra_address(state, live_segment, live_offset)
     if ghidra_address is None:
         return _error(
+            "debug_map_to_ghidra",
             f"no anchored range covers live {live_segment:#06x}:"
             f"{live_offset:#06x} - translating it would silently produce a "
-            "wrong Ghidra address"
+            "wrong Ghidra address",
+            "no_mapping",
         )
-    return [types.TextContent(type="text", text=json.dumps({
-        "ghidra_address": ghidra_address, "label": label,
-    }))]
+    return _ok({"ghidra_address": ghidra_address, "label": label})
 
 
 def _status(state):
-    return [types.TextContent(type="text", text=json.dumps({"ranges": state["ranges"]}))]
+    return _ok({"ranges": state["ranges"]})
 
 
 def _persisted_fields(entry):
@@ -643,9 +769,20 @@ def _save_ranges(ranges):
     text = json.dumps([_persisted_fields(r) for r in ranges], indent=2)
     with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent,
                                      delete=False) as tmp:
-        tmp.write(text)
-        tmp.flush()
-        os.fsync(tmp.fileno())
-    if path.exists():
-        os.chmod(tmp.name, path.stat().st_mode)
-    os.replace(tmp.name, path)
+        try:
+            tmp.write(text)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        except OSError:
+            # A full disk fails here - don't leave a half-written temp
+            # file behind next to the real map on every attempt.
+            tmp.close()
+            os.unlink(tmp.name)
+            raise
+    try:
+        if path.exists():
+            os.chmod(tmp.name, path.stat().st_mode)
+        os.replace(tmp.name, path)
+    except OSError:
+        os.unlink(tmp.name)
+        raise

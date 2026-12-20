@@ -76,7 +76,7 @@ reports the negotiated protocol and features).
 | `headless` | `false` | Spawn without a window (SDL dummy video driver). |
 | `mute` | `false` | Spawn without sound output (SDL dummy audio driver). The engine still emulates audio; this just stops it reaching a real device. |
 | `protocol` | *(negotiates highest)* | Pin the bridge to a lower protocol version, e.g. `"1.0"`. |
-| `mode` | `full` | Capability mode: `observe` (read-only), `interact` (+ input, video capture, scripts, lifecycle), `full` (+ memory writes, port I/O, register writes, debugger). Human-edited only. |
+| `mode` | `full` | Capability mode: `observe` (read-only), `interact` (+ input, input recording, video capture, disk-image swapping, lifecycle), `full` (+ memory writes, port I/O incl. `port_read`, register writes, debugger, Lua scripts, `drive_mount`, `mount_lock`). Human-edited only. |
 | `token_file` | *(engine default)* | Token file of an already-running instance to attach to. |
 | `mount_allowed_bases` | *(empty)* | Up to 5 absolute host directories a spawned instance may let `drive_mount` mount. Human-edited only; unset means every `drive_mount` call is refused by policy. |
 | `mount_allowed_image_roots` | *(empty)* | Same mechanism for `drive_swap`'s disk-image source roots. Human-edited only. |
@@ -127,10 +127,12 @@ what the attached engine build supports:
   (protocol 1.15, `debug_call` feature). Execution control needs an
   interpreted CPU core (`normal`/`full`); disassembly and backtrace work on any build.
 - **Ghidra address mapping** — `debug_map_set_base`, `debug_map_to_live`, `debug_map_to_ghidra`,
-  `debug_map_status`, `debug_map_auto`: pure client-side arithmetic translating between a Ghidra
-  project's addresses and live segment:offset, once anchored at one known point.
-- **Symbols** — `debug_symbols_load`, `debug_symbols_status`: paste in names from a Ghidra MCP
-  server so disassembly, breakpoint hits, backtraces, and the memory map show symbol names.
+  `debug_map_status`, `debug_map_auto`, `debug_map_delete`: pure client-side arithmetic
+  translating between a Ghidra project's addresses and live segment:offset, once anchored at one
+  known point.
+- **Symbols** — `debug_symbols_load`, `debug_symbols_status`, `debug_symbols_clear`: paste in
+  names from a Ghidra MCP server so disassembly, breakpoint hits, backtraces, and the memory map
+  show symbol names.
 - **Scripts** — `script_load`, `script_start`, `script_status`, `script_log`, `script_stop`:
   run sandboxed Lua inside the emulator for logic that shouldn't need a round-trip per step.
 - **Media & drives** — `video_capture_start`/`stop`, `video_capture_status`, `drive_list`,

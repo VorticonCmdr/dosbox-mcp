@@ -14,7 +14,13 @@ import pytest
 
 from dosbox_mcp import lifecycle as lifecycle_module
 from dosbox_mcp.config import Config, engine_config_dir
-from dosbox_mcp.lifecycle import InstanceManager, LifecycleError, RingLog, SpawnError
+from dosbox_mcp.lifecycle import (
+    AlreadyExited,
+    InstanceManager,
+    LifecycleError,
+    RingLog,
+    SpawnError,
+)
 
 
 def _write_script(path, body):
@@ -513,7 +519,9 @@ class TestSelfExitedChild:
         pid = manager.pid
         state_dir = manager._state_dir
         _wait_until_exited(manager)
-        with pytest.raises(LifecycleError,
+        # AlreadyExited specifically: bridge_stop detaches on it, but
+        # not on the plain "no managed instance" LifecycleError.
+        with pytest.raises(AlreadyExited,
                            match=rf"pid {pid}\) had already exited.*code 3"):
             manager.stop()
         assert not state_dir.exists()

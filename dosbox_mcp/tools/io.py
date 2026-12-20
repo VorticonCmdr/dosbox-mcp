@@ -10,9 +10,25 @@ def register(server, client, add_tool, feature=None):
         name="port_read",
         description=(
             "Read an x86 I/O port. Width is 1 (byte) or 2 (word). "
-            "Use for VGA registers, sound cards, HGC control ports."
+            "Use for VGA registers, sound cards, HGC control ports. "
+            "Not side-effect free: many ports change device state when "
+            "read (e.g. 0x3DA resets the VGA attribute flip-flop, 0x60 "
+            "consumes a keyboard byte, UART/sound status reads clear "
+            "latches), so it is available only in 'full' mode."
         ),
-        risk="read",
+        # Not "read", despite the name: on real (and emulated) hardware
+        # an IN instruction is a bus cycle the device sees and may act
+        # on - reading 0x3DA resets the attribute-controller flip-flop,
+        # reading 0x60 consumes a byte from the keyboard controller,
+        # UART/sound-card data and status reads clear latches. Any of
+        # those can desynchronize the guest's own driver, which observe
+        # mode's "never touch the engine" guarantee is supposed to rule
+        # out (the same reasoning that took mem_snapshot out of "read").
+        # Classed with port_write - the README already puts all "port
+        # I/O" in full mode - and, like port_write, not idempotent:
+        # reading the same port twice can return different values and
+        # trigger the side effect twice.
+        risk="mutate_guest",
         title="Read I/O Port",
         schema={
             "type": "object",

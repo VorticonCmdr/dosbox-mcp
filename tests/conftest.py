@@ -25,3 +25,14 @@ def isolate_config(monkeypatch, tmp_path):
     ~/.config/dosbox-mcp/config.toml never leaks into test results."""
     monkeypatch.setenv("DOSBOX_MCP_CONFIG", str(tmp_path / "no_such_config.toml"))
     monkeypatch.delenv("DOSBOX_API_URL", raising=False)
+
+
+@pytest.fixture(autouse=True)
+def isolate_ghidra_map(monkeypatch, tmp_path):
+    """Point the persisted Ghidra address map at a disposable file. Any
+    debug_map_set_base/_auto/_delete call persists, and build_server
+    loads the map at startup, so without this a test that anchors a
+    range (test_symbols_tools' annotator tests did) writes the real
+    user config dir, and a developer's real map leaks ranges into every
+    server-building test."""
+    monkeypatch.setenv("DOSBOX_MCP_GHIDRA_MAP", str(tmp_path / "ghidra_map.json"))

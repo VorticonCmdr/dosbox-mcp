@@ -38,7 +38,8 @@ def register(server, client, add_tool, feature=None):
         ),
         risk="mutate_guest",
         title="Load Script",
-        interact_ok=True,
+        # Full mode only, not interact: a Lua script can read and write
+        # guest memory, which interact is documented not to allow.
         schema={
             "type": "object",
             "additionalProperties": False,
@@ -89,7 +90,7 @@ def register(server, client, add_tool, feature=None):
         ),
         risk="mutate_guest",
         title="Start Script",
-        interact_ok=True,
+        # Full mode only, like script_load: it starts the same code.
         schema={"type": "object", "properties": {}},
         handler=lambda args: _script_start(client),
     )

@@ -108,6 +108,24 @@ def engine_config_dir(home: Path) -> Path:
     return home / name
 
 
+def _expand_user(value: str, what: str) -> Path:
+    """Path(value) with a leading ~ / ~user expanded, as a shell would.
+    The config template itself shows a ~ path, and nothing downstream
+    (open(), subprocess) expands it - a literal "~" directory never
+    exists. ValueError when the home directory cannot be determined
+    (e.g. ~nosuchuser), which config loading reports like any other
+    invalid value."""
+    try:
+        return Path(value).expanduser()
+    except RuntimeError as e:
+        raise ValueError(f"{what} {value!r}: cannot expand ~ ({e})") from e
+
+
+def _env_token_file() -> Path | None:
+    env = os.environ.get("DOSBOX_TOKEN_FILE")
+    return _expand_user(env, "DOSBOX_TOKEN_FILE") if env else None
+
+
 def resolved_token_path(token_file: Path | None = None) -> Path:
     """Where read_token() will actually look: the given path, else
     DOSBOX_TOKEN_FILE, else the engine's default location. Exposed so
@@ -116,8 +134,15 @@ def resolved_token_path(token_file: Path | None = None) -> Path:
     Config.load()."""
     if token_file is not None:
         return token_file
-    env = os.environ.get("DOSBOX_TOKEN_FILE")
-    return Path(env) if env else default_token_path()
+    return _env_token_file() or default_token_path()
+
+
+def read_token_file(path: Path) -> str | None:
+    """The token stored in exactly `path` (stripped), or None when the
+    file does not exist. No env var lookup - see read_token for that."""
+    if path.is_file():
+        return path.read_text(encoding="utf-8").strip()
+    return None
 
 
 def read_token(token_file: Path | None = None) -> str | None:
@@ -127,10 +152,7 @@ def read_token(token_file: Path | None = None) -> str | None:
     env = os.environ.get("DOSBOX_API_TOKEN")
     if env:
         return env
-    path = resolved_token_path(token_file)
-    if path.is_file():
-        return path.read_text(encoding="utf-8").strip()
-    return None
+    return read_token_file(resolved_token_path(token_file))
 
 
 def _require(condition: bool, message: str) -> None:
@@ -168,7 +190,10 @@ def _validate_path(key: str):
     def check(value: object) -> Path:
         _require(isinstance(value, str) and value != "",
                  f"{key} must be a non-empty string path, got {value!r}")
-        return Path(value)
+        # Expanded here so the loaded Config holds a usable path.
+        # update_config_file() runs this only to validate and still
+        # writes the string the user typed, ~ and all.
+        return _expand_user(value, key)
     return check
 
 
@@ -190,6 +215,16 @@ def _validate_path_list(key: str):
             _require(isinstance(item, str) and item != "",
                      f"{key} entries must be non-empty strings, got {item!r}")
             path = Path(item)
+            # Deliberately NOT expanded: these entries are written
+            # verbatim into the engine's own config as its mount
+            # whitelist, and the engine matches a caller's raw path
+            # against them - the strict "absolute, existing, no
+            # symlink" checks below are what keep the two in step.
+            # A ~ entry is refused loudly instead of being silently
+            # rewritten into something the operator never typed.
+            _require(not item.startswith("~"),
+                     f"{key} entry {item!r} starts with ~, which is not "
+                     f"expanded here - write the absolute path instead")
             # Absolute and an existing directory: the engine's own
             # ParsePathList canonicalizes each entry and silently drops
             # (log warning only) anything that doesn't resolve - an
@@ -272,8 +307,7 @@ class Config:
         port = data.get("port", DEFAULT_PORT)
         base = os.environ.get("DOSBOX_API_URL") or f"http://127.0.0.1:{port}"
 
-        env_token_file = os.environ.get("DOSBOX_TOKEN_FILE")
-        token_file = Path(env_token_file) if env_token_file else data.get("token_file")
+        token_file = _env_token_file() or data.get("token_file")
 
         cfg = cls(
             base_url=validate_base_url(base),
@@ -344,8 +378,10 @@ _CONFIG_TEMPLATE = """\
 
 # Capability mode: what a connected agent may do.
 #   observe  - read-only tools only
-#   interact - adds input, video capture, script, instance lifecycle
-#   full     - everything (memory writes, port IO, cpu control, debugger)
+#   interact - adds input, input recording, video capture, disk-image
+#              swapping (drive_swap), instance lifecycle
+#   full     - everything (memory writes, port IO, cpu control, debugger,
+#              Lua scripts, drive_mount, mount_lock)
 # Human-edited only: no tool can change this.
 #mode = "full"
 

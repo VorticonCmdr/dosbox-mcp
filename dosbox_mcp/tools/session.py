@@ -47,8 +47,9 @@ def register(server, client, add_tool, feature=None):
         name="session_info",
         description=(
             "Connection details for driving the REST API directly: base "
-            "URL, token location, and a curl example that reads the token "
-            "from its file. Use this when you need an endpoint the MCP "
+            "URL, where the token in use comes from, and a curl example "
+            "that has the shell read it (from its file or "
+            "DOSBOX_API_TOKEN). Use this when you need an endpoint the MCP "
             "tools don't wrap, such as saving a video frame to a file. "
             "The token value itself is never returned - it stays out of "
             "transcripts by design."
@@ -107,26 +108,114 @@ def _shutdown(client):
     return [types.TextContent(type="text", text=json.dumps(result))]
 
 
-def _session_info(client):
-    import mcp.types as types
-    from dosbox_mcp.config import read_token, resolved_token_path
+def _token_source(config) -> tuple[str | None, str | None, object]:
+    """Where the token the connection sends comes from, mirroring its
+    own lookup (config.token, else read_token(config.token_file)).
 
+    Returns (token, source, token_path) with source one of "env",
+    "file", "memory" or None (no token). Never returns anything the
+    caller is meant to print except source and token_path.
+
+    config.token is set at startup from the env var or token file, but
+    also by bridge_start to the spawn token it handed its child through
+    the child's environment only. The two are told apart by comparing
+    against what the env var and the file hold right now rather than by
+    tracking where the value came from: that also covers a token file
+    rewritten since startup (the remembered token then no longer exists
+    anywhere a shell can read it, which is exactly what matters here).
+    """
+    import os
+
+    from dosbox_mcp.config import read_token_file, resolved_token_path
+
+    token_path = resolved_token_path(config.token_file)
+    env_token = os.environ.get("DOSBOX_API_TOKEN") or None
+    try:
+        file_token = read_token_file(token_path)
+    except OSError:
+        file_token = None
+
+    if config.token:
+        token = config.token
+        if token == env_token:
+            source = "env"
+        elif token == file_token:
+            source = "file"
+        else:
+            source = "memory"
+    else:
+        # Same precedence as read_token(): env var first, then file.
+        token = env_token or file_token
+        source = "env" if env_token else "file" if file_token else None
+    return token, source, token_path
+
+
+def _session_info(client):
+    import shlex
+
+    import mcp.types as types
+
+    # `client` is the Connection; its config holds the token actually
+    # in use, the configured token_file and webserver_require_auth. A
+    # caller without one (a bare test double exposing only base_url)
+    # gets the plain defaults: no remembered token, default lookup.
+    config = getattr(client, "config", None)
+    if config is None:
+        from dosbox_mcp.config import Config
+        config = Config(base_url=client.base_url)
     base_url = client.base_url
-    token = read_token()
-    token_path = resolved_token_path()
+    status_url = shlex.quote(f"{base_url}/api/v1/status")
+    token, source, token_path = _token_source(config)
 
     # The token value never enters the transcript (design rule,
-    # self-audit 2026-07-17). The curl example reads it from the file
-    # at run time instead.
-    info = {"base_url": base_url, "token_file": str(token_path)}
-    if token:
+    # self-audit 2026-07-17): each curl example makes the shell fetch it
+    # (from the file or the env var) at run time instead. `token` is
+    # only ever compared, never formatted into the output.
+    info = {"base_url": base_url}
+    if source == "file":
         info["token"] = "present"  # nosec B105 - status word, not a secret
+        info["token_source"] = "token_file"
+        info["token_file"] = str(token_path)
         info["example"] = (
-            f'curl -H "Authorization: Bearer $(cat {token_path})" '
-            f"{base_url}/api/v1/status"
+            "curl -H \"Authorization: Bearer "
+            f"$(cat {shlex.quote(str(token_path))})\" {status_url}"
         )
+    elif source == "env":
+        info["token"] = "present"  # nosec B105 - status word, not a secret
+        info["token_source"] = "DOSBOX_API_TOKEN"
+        info["example"] = (
+            f'curl -H "Authorization: Bearer $DOSBOX_API_TOKEN" {status_url}'
+        )
+    elif source == "memory":
+        info["token"] = "present"  # nosec B105 - status word, not a secret
+        info["token_source"] = "bridge_memory"
+        note = (
+            "The token in use is held only in the bridge's memory - "
+            "typically the one bridge_start handed to the instance it "
+            "spawned. It is not in any file or environment variable your "
+            "shell can read (the token file and DOSBOX_API_TOKEN, if "
+            "present, hold a different token), so direct REST access to "
+            "this instance with a bearer token is not possible that way; "
+            "use the MCP tools instead."
+        )
+        if not config.webserver_require_auth:
+            note += (
+                " webserver_require_auth=false is set, so a spawned "
+                "instance accepts requests without an Authorization "
+                "header."
+            )
+            info["example"] = f"curl {status_url}"
+        info["note"] = note
+    elif not config.webserver_require_auth:
+        info["token"] = "absent"  # nosec B105 - status word, not a secret
+        info["note"] = (
+            "No token in use: webserver_require_auth=false is set, so no "
+            "Authorization header is needed."
+        )
+        info["example"] = f"curl {status_url}"
     else:
         info["token"] = "absent"  # nosec B105 - status word, not a secret
+        info["token_file"] = str(token_path)
         info["note"] = (
             "No token available yet: DOSBOX_API_TOKEN is unset and the "
             "token file does not exist. Start dosbox with "

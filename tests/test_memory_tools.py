@@ -9,6 +9,7 @@ import pytest
 
 from dosbox_mcp.client import DosboxError
 from dosbox_mcp.tools.memory import (
+    MAX_EXPECTED_BYTES,
     MAX_LENGTH_BYTES,
     MAX_RENDERED_VIEW_BYTES,
     _dos_ems_status,
@@ -402,6 +403,98 @@ def test_mem_write_accepts_data_at_exactly_the_length_cap():
     result = _mem_write(client, {"offset": 0, "data": at_cap})
     assert isinstance(result, list)
     assert client.last_method == "put"
+
+
+def _error_text(result):
+    return result.content[0].text
+
+
+def test_mem_write_malformed_data_error_names_the_data_field():
+    result = _mem_write(_FakeClient(), {"offset": 0, "data": "not valid base64!!"})
+    assert "data must be valid base64" in _error_text(result)
+
+
+# 'expected' rides in an If-Match header, not the JSON body: before it
+# was validated, malformed base64 reached the engine as-is, a newline
+# made httpx raise "Illegal header value", and a non-ASCII character
+# escaped as an uncaught UnicodeEncodeError while encoding the header.
+
+
+@pytest.mark.parametrize("expected", [
+    "not valid base64!!",   # invalid alphabet
+    "AA=",                  # bad padding
+    "AA==\n",              # embedded newline - would break the header
+    "AA==\r\nX-Evil: 1",  # header injection attempt
+    "AAÉ=",                 # non-ASCII - UnicodeEncodeError in httpx
+    "AA\u2028AA",          # non-ASCII line separator
+])
+def test_mem_write_rejects_malformed_expected_without_calling_client(expected):
+    client = _FakeClient()
+    result = _mem_write(client, {"offset": 0, "data": "AQ==", "expected": expected})
+    assert result.isError is True
+    assert "expected must be valid base64" in _error_text(result)
+    assert client.last_method is None
+
+
+def test_mem_write_rejects_expected_over_its_cap_without_calling_client():
+    oversized = base64.b64encode(b"\x00" * (MAX_EXPECTED_BYTES + 1)).decode()
+    client = _FakeClient()
+    result = _mem_write(client, {"offset": 0, "data": "AQ==", "expected": oversized})
+    assert result.isError is True
+    assert f"expected must decode to at most {MAX_EXPECTED_BYTES} bytes" in _error_text(result)
+    assert client.last_method is None
+
+
+def test_mem_write_expected_cap_fits_in_the_engines_header_line_limit():
+    # cpp-httplib's CPPHTTPLIB_HEADER_MAX_LENGTH (8192) bounds the whole
+    # header line, name and CRLF included.
+    at_cap = base64.b64encode(b"\x00" * MAX_EXPECTED_BYTES).decode()
+    assert len(f"If-Match: {at_cap}\r\n") <= 8192
+
+
+def test_mem_write_accepts_expected_at_exactly_its_cap():
+    at_cap = base64.b64encode(b"\x00" * MAX_EXPECTED_BYTES).decode()
+    client = _FakeClient({"memory": {"addr": 0}})
+    result = _mem_write(client, {"offset": 0, "data": "AQ==", "expected": at_cap})
+    assert isinstance(result, list)
+    assert client.last_kwargs["headers"] == {"If-Match": at_cap}
+
+
+def test_mem_write_rejects_empty_expected_instead_of_writing_unconditionally():
+    # The engine treats an empty If-Match as no precondition - passing
+    # it through would silently turn a CAS into an unconditional write.
+    client = _FakeClient()
+    result = _mem_write(client, {"offset": 0, "data": "AQ==", "expected": ""})
+    assert result.isError is True
+    assert "omit 'expected'" in _error_text(result)
+    assert client.last_method is None
+
+
+def test_mem_write_valid_cas_sends_header_and_body_unchanged():
+    client = _FakeClient({"memory": {"addr": 0x1234}})
+    result = _mem_write(client, {
+        "offset": 0x1234, "data": "AQIDBA==", "expected": "BQYHCA==",
+    })
+    assert isinstance(result, list)
+    assert client.last_method == "put"
+    assert client.last_kwargs == {
+        "json": {"data": "AQIDBA=="},
+        "headers": {"If-Match": "BQYHCA=="},
+    }
+
+
+def test_mem_write_schema_bounds_expected():
+    from dosbox_mcp.tools import memory
+
+    captured = {}
+
+    def add_tool(**kw):
+        captured[kw["name"]] = kw
+
+    memory.register(None, None, add_tool)
+    prop = captured["mem_write"]["schema"]["properties"]["expected"]
+    assert prop["minLength"] == 1
+    assert prop["maxLength"] == -(-MAX_EXPECTED_BYTES // 3) * 4
 
 
 # ---------------------------------------------------------------------------

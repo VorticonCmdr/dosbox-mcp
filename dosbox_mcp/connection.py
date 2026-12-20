@@ -163,7 +163,27 @@ class Connection:
         client = DosboxClient(self._config.base_url, token,
                               transport=self._transport)
         try:
-            info = client.get(INFO_PATH)
+            try:
+                info = client.get(INFO_PATH)
+            except ValueError as e:
+                # A 200 labelled application/json whose body does not
+                # parse (JSONDecodeError is a ValueError). Caught here,
+                # not by the generic ValueError clause below, so the
+                # message names the real problem instead of a bare
+                # "Expecting value: line 1 column 1".
+                raise NotConnected(
+                    self._not_an_engine(f"a body that is not valid JSON ({e})")
+                ) from None
+            if not isinstance(info, dict):
+                # Something other than the engine holds the port and
+                # answers 200 on this route (a web server's HTML page,
+                # a JSON list, ...). DosboxClient hands back bytes for
+                # non-JSON content types and whatever resp.json() yields
+                # otherwise; without this check info.get() below raised
+                # a raw AttributeError straight past guard().
+                what = ("non-JSON content" if isinstance(info, bytes)
+                        else f"a JSON {type(info).__name__}")
+                raise NotConnected(self._not_an_engine(what))
             effective = effective_version(info, pin=self._config.protocol)
         except httpx.TransportError as e:
             client.close()
@@ -174,9 +194,18 @@ class Connection:
             client.close()
             raise NotConnected(str(e)) from e
         except BaseException:
+            # Also covers the NotConnected raised above for a body that
+            # is not a JSON object.
             client.close()
             raise
         return client, info, effective
+
+    def _not_an_engine(self, what: str) -> str:
+        return (
+            f"the server at {self._config.base_url} answered {INFO_PATH} "
+            f"with {what} instead of a JSON object - it does not look like "
+            "a dosbox-automation engine (is another program using the port?)"
+        )
 
     def _install(self, client, info, effective):
         """Make a probed client the live connection. Caller holds _lock."""
@@ -511,6 +540,38 @@ def to_error_result(message: str, *, tool: str | None = None,
     )
 
 
+# Everything Connection.call() (and so get/post/...) can raise for a
+# failure that is the engine's or the connection's, not a bridge bug.
+# guard() maps these for every guarded tool; an unguarded handler that
+# still talks to the engine (bridge_swagger) catches the same tuple and
+# goes through call_error_result, so both report a failure identically.
+CALL_ERRORS = (NotConnected, CallTimedOut, BadRequest, EngineRestarted,
+               DosboxError)
+
+
+def call_error_result(e: Exception, *, tool: str | None = None
+                      ) -> types.CallToolResult:
+    """The error result for one of CALL_ERRORS."""
+    if isinstance(e, NotConnected):
+        return to_error_result(str(e), tool=tool, code="not_connected")
+    if isinstance(e, CallTimedOut):
+        return to_error_result(str(e), tool=tool, code="timeout")
+    if isinstance(e, BadRequest):
+        return to_error_result(str(e), tool=tool, code="bad_request")
+    if isinstance(e, EngineRestarted):
+        return to_error_result(
+            f"{e} - guest state (breakpoints, freezes, loaded "
+            "script, recording) is gone; call bridge_status or "
+            "dosbox_status before continuing.",
+            tool=tool, code="engine_restarted",
+        )
+    if isinstance(e, DosboxError):
+        return to_error_result(e.message, tool=tool, route=e.route,
+                               code=e.code, retryable=e.retryable,
+                               retry_after=e.retry_after)
+    raise TypeError(f"not a call error: {e!r}") from e
+
+
 def guard(connection: Connection, handler, feature=None, tool_name=None):
     """Wrap a tool handler with connection and feature checks. Failures
     return CallToolResult(isError=True): an agent must be able to tell
@@ -538,21 +599,6 @@ def guard(connection: Connection, handler, feature=None, tool_name=None):
                         tool=tool_name, code="feature_disabled",
                     )
             return handler(args)
-        except NotConnected as e:
-            return to_error_result(str(e), tool=tool_name, code="not_connected")
-        except CallTimedOut as e:
-            return to_error_result(str(e), tool=tool_name, code="timeout")
-        except BadRequest as e:
-            return to_error_result(str(e), tool=tool_name, code="bad_request")
-        except EngineRestarted as e:
-            return to_error_result(
-                f"{e} - guest state (breakpoints, freezes, loaded "
-                "script, recording) is gone; call bridge_status or "
-                "dosbox_status before continuing.",
-                tool=tool_name, code="engine_restarted",
-            )
-        except DosboxError as e:
-            return to_error_result(e.message, tool=tool_name, route=e.route,
-                                   code=e.code, retryable=e.retryable,
-                                   retry_after=e.retry_after)
+        except CALL_ERRORS as e:
+            return call_error_result(e, tool=tool_name)
     return guarded

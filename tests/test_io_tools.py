@@ -65,3 +65,21 @@ def test_port_write_forwards_explicit_width():
 
     assert client.last_kwargs["json"] == {
         "port": 0x3D4, "value": 0x0E, "width": 2}
+
+
+def test_port_read_is_registered_as_a_guest_mutation_not_a_read():
+    # An IN on many ports changes device state (0x3DA resets the VGA
+    # attribute flip-flop, 0x60 consumes a keyboard byte), so port_read
+    # must not be exposed in observe/interact the way risk="read" would.
+    from dosbox_mcp.tools import io
+
+    captured = {}
+
+    def add_tool(**kw):
+        captured[kw["name"]] = kw
+
+    io.register(None, None, add_tool)
+    port_read = captured["port_read"]
+    assert port_read["risk"] == "mutate_guest"
+    assert not port_read.get("interact_ok", False)
+    assert not port_read.get("idempotent", False)

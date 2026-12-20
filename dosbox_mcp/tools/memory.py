@@ -29,6 +29,17 @@ _SEGMENT_REGISTERS = ("cs", "ds", "es", "fs", "gs", "ss")
 # mem_read's length cap otherwise, despite writing the same class of
 # oversized payload into the bridge process and onto the wire).
 _MAX_WRITE_DATA_CHARS = -(-MAX_LENGTH_BYTES // 3) * 4
+# mem_write's 'expected' travels in an If-Match header, not the JSON
+# body, so it needs its own, much smaller cap: the engine's HTTP server
+# (cpp-httplib, CPPHTTPLIB_HEADER_MAX_LENGTH) rejects any header line
+# over 8192 bytes, and 4096 bytes is 5464 base64 chars - comfortably
+# under that with the "If-Match: " name and CRLF added. PROTOCOL.md
+# documents no If-Match size limit of its own, so the header line cap
+# is the real one. Compare-and-swap operands are a lock byte or a
+# counter in practice; a caller needing to guard a bigger region can
+# batch_execute's mem_cas (a JSON body, no header limit).
+MAX_EXPECTED_BYTES = 4096
+_MAX_EXPECTED_CHARS = -(-MAX_EXPECTED_BYTES // 3) * 4
 
 # Mirrors the engine's own DefaultSearchLimit/MaxSearchLimit
 # (src/webserver/private/memory.h), shared by mem_search/mem_scan/
@@ -119,7 +130,8 @@ def register(server, client, add_tool, feature=None):
             f"decodes to at most {MAX_LENGTH_BYTES} bytes, matching "
             "mem_read's own read cap). 'expected' (base64) makes this a "
             "compare-and-swap: the write only happens if the bytes "
-            "currently at the address exactly match 'expected' first - "
+            "currently at the address exactly match 'expected' first "
+            f"(non-empty, at most {MAX_EXPECTED_BYTES} bytes decoded) - "
             "safe against something else changing the value between an "
             "earlier read and this write. On success the response is "
             "{status: 'ok', addr: <int>}; on a mismatch it's {conflict: "
@@ -162,9 +174,12 @@ def register(server, client, add_tool, feature=None):
                     "description": (
                         "Base64-encoded bytes the address must "
                         "currently hold for the write to happen "
-                        "(compare-and-swap). Omit for an unconditional "
-                        "write."
+                        "(compare-and-swap). Must decode to 1-"
+                        f"{MAX_EXPECTED_BYTES} bytes. Omit for an "
+                        "unconditional write."
                     ),
+                    "minLength": 1,
+                    "maxLength": _MAX_EXPECTED_CHARS,
                 },
             },
             "required": ["offset", "data"],
@@ -236,23 +251,50 @@ def _validate_read_args(length, view):
         raise ValueError("length must be a multiple of 4 for view='dwords'")
 
 
-def _validate_write_data(data):
+def _validate_base64_arg(value, field, max_bytes):
     """mem_read's length has a client-side cap enforced before any
     request goes out; mem_write's data - the same class of payload,
     just flowing the other direction - previously had none at all, so a
     caller could make the bridge build, encode and transmit an
     arbitrarily large body before the engine's own (much larger, 128
     MiB) cap ever got a chance to reject it. Also rejects malformed
-    base64 here, with a clear message, instead of letting it reach the
-    engine as one."""
+    base64 here, with a clear message naming the field, instead of
+    letting it reach the engine as one. For 'expected' this matters
+    even more: it rides in an If-Match header, where a non-ASCII
+    character used to escape as an uncaught UnicodeEncodeError and an
+    embedded newline as httpx's opaque "Illegal header value" - strict
+    base64 admits neither, so passing this check makes the value
+    header-safe."""
+    if not isinstance(value, str):
+        raise ValueError(f"{field} must be a base64 string, got {value!r}")
     try:
-        raw = base64.b64decode(data, validate=True)
+        raw = base64.b64decode(value, validate=True)
     except Exception as e:
-        raise ValueError(f"data must be valid base64: {e}") from e
-    if len(raw) > MAX_LENGTH_BYTES:
+        raise ValueError(f"{field} must be valid base64: {e}") from e
+    if len(raw) > max_bytes:
         raise ValueError(
-            f"data must decode to at most {MAX_LENGTH_BYTES} bytes, "
+            f"{field} must decode to at most {max_bytes} bytes, "
             f"got {len(raw)}"
+        )
+    return raw
+
+
+def _validate_write_data(data):
+    _validate_base64_arg(data, "data", MAX_LENGTH_BYTES)
+
+
+def _validate_expected(expected):
+    raw = _validate_base64_arg(expected, "expected", MAX_EXPECTED_BYTES)
+    if not raw:
+        # The engine treats an empty If-Match as no precondition at all
+        # (WriteMemoryCommand only compares when expected_data is
+        # non-empty) and PROTOCOL.md gives it no meaning, so passing it
+        # through would silently turn a requested compare-and-swap into
+        # an unconditional write. Rejected instead: omit 'expected' for
+        # that.
+        raise ValueError(
+            "expected must decode to at least 1 byte - omit 'expected' "
+            "for an unconditional write"
         )
 
 
@@ -334,6 +376,8 @@ def _mem_write(client, args):
     try:
         path = _mem_path(offset, segment)
         _validate_write_data(data)
+        if expected is not None:
+            _validate_expected(expected)
     except ValueError as e:
         return to_error_result(str(e), tool="mem_write", code="invalid_argument")
 

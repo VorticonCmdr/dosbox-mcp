@@ -3,7 +3,9 @@
 #
 
 import json
+import shlex
 
+from dosbox_mcp.config import Config
 from dosbox_mcp.tools.session import _session_info, _shutdown, _status
 
 _STATUS_RESPONSE = {
@@ -142,8 +144,15 @@ def test_shutdown_posts_the_shutdown_route():
 
 
 class _FakeInfoClient:
-    def __init__(self, base_url="http://127.0.0.1:8386"):
+    """Stands in for the Connection: session_info reads base_url and the
+    connection's config (token in use, token_file, require_auth)."""
+
+    def __init__(self, base_url="http://127.0.0.1:8386", token=None,
+                 token_file=None, webserver_require_auth=True):
         self.base_url = base_url
+        self.config = Config(base_url=base_url, token=token,
+                             token_file=token_file,
+                             webserver_require_auth=webserver_require_auth)
 
 
 def test_session_info_reports_absent_token_with_no_curl_example():
@@ -175,3 +184,98 @@ def test_session_info_reports_the_token_file_read_token_actually_used(
     assert str(token_file) in body["example"]
     # The token value itself must never appear - only its file path.
     assert "s3cr3t" not in json.dumps(body)
+
+
+SECRET = "s3cr3t-" + "x" * 40
+
+
+def _info(client):
+    result = _session_info(client)
+    text = result[0].text
+    # Hard rule, every case: the token value never reaches the output.
+    assert SECRET not in text
+    return json.loads(text)
+
+
+def test_session_info_uses_the_configured_token_file(tmp_path):
+    # Regression: token_file from the bridge config used to be ignored
+    # (read_token()/resolved_token_path() were called without it), so a
+    # token found only there was reported "absent".
+    token_file = tmp_path / "configured_token"
+    token_file.write_text(SECRET + "\n", encoding="utf-8")
+
+    body = _info(_FakeInfoClient(token=SECRET, token_file=token_file))
+
+    assert body["token"] == "present"
+    assert body["token_source"] == "token_file"
+    assert body["token_file"] == str(token_file)
+    assert f"$(cat {shlex.quote(str(token_file))})" in body["example"]
+
+
+def test_session_info_shell_quotes_the_token_file_path(tmp_path):
+    token_file = tmp_path / "dir with space" / "it's a token"
+    token_file.parent.mkdir()
+    token_file.write_text(SECRET, encoding="utf-8")
+
+    body = _info(_FakeInfoClient(token_file=token_file))
+
+    quoted = shlex.quote(str(token_file))
+    assert quoted != str(token_file)
+    # Inside "$(...)" a shell parses the substitution afresh, so the
+    # single-quoted path works there even within the double-quoted
+    # header (checked by hand in bash and zsh; shlex.split cannot model
+    # command substitution, so it is not used to check it here).
+    assert f'"Authorization: Bearer $(cat {quoted})"' in body["example"]
+
+
+def test_session_info_reports_the_env_var(monkeypatch, tmp_path):
+    monkeypatch.setenv("DOSBOX_API_TOKEN", SECRET)
+
+    body = _info(_FakeInfoClient(token=SECRET))
+
+    assert body["token"] == "present"
+    assert body["token_source"] == "DOSBOX_API_TOKEN"
+    assert "$DOSBOX_API_TOKEN" in body["example"]
+    assert "cat" not in body["example"]
+    assert "token_file" not in body
+
+
+def test_session_info_env_var_without_remembered_token(monkeypatch):
+    monkeypatch.setenv("DOSBOX_API_TOKEN", SECRET)
+    body = _info(_FakeInfoClient())
+    assert body["token_source"] == "DOSBOX_API_TOKEN"
+
+
+def test_session_info_spawn_token_held_in_memory_only(monkeypatch, tmp_path):
+    # Regression: bridge_start hands its child the token through the
+    # child's environment only and keeps it in conn.config.token. The
+    # old code said "absent" here - or, with some other instance's
+    # token file around, pointed the curl example at that file.
+    other = tmp_path / "other_instance_token"
+    other.write_text("token-of-another-instance", encoding="utf-8")
+    monkeypatch.setenv("DOSBOX_TOKEN_FILE", str(other))
+
+    body = _info(_FakeInfoClient(token=SECRET))
+
+    assert body["token"] == "present"
+    assert body["token_source"] == "bridge_memory"
+    assert "not possible" in body["note"]
+    assert "example" not in body
+    assert "token_file" not in body
+    assert str(other) not in json.dumps(body)
+
+
+def test_session_info_spawn_token_with_auth_disabled(tmp_path):
+    body = _info(_FakeInfoClient(token=SECRET, webserver_require_auth=False))
+
+    assert body["token_source"] == "bridge_memory"
+    assert "Authorization" not in body["example"]
+    assert body["example"].startswith("curl ")
+
+
+def test_session_info_no_token_and_auth_disabled():
+    body = _info(_FakeInfoClient(webserver_require_auth=False))
+
+    assert body["token"] == "absent"
+    assert "no Authorization header is needed" in body["note"]
+    assert body["example"] == "curl http://127.0.0.1:8386/api/v1/status"

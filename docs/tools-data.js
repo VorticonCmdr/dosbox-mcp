@@ -49,7 +49,7 @@ const TOOLS = [
 
   ["cpu_read_registers", true, "CPU & ports", "cpu_registers", "Read all CPU registers: general, segment, eip, flags.", "{}"],
   ["cpu_write_register", false, "CPU & ports", "cpu_control", "Write a CPU register.", "{\"register\": \"eax\", \"value\": 0}"],
-  ["port_read", true, "CPU & ports", "port_io", "Read an x86 I/O port.", "{\"port\": 968, \"width\": 1}"],
+  ["port_read", false, "CPU & ports", "port_io", "Read an x86 I/O port. Full mode only: many ports change device state when read.", "{\"port\": 968, \"width\": 1}"],
   ["port_write", false, "CPU & ports", "port_io", "Write an x86 I/O port.", "{\"port\": 968, \"value\": 1, \"width\": 1}"],
 
   ["debug_status", true, "Debugger", "debugger", "Whether execution is paused.", "{}"],
@@ -71,13 +71,15 @@ const TOOLS = [
   ["debug_call", false, "Debugger", "debug_call", "Run a guest routine from the paused state, once per case, and restore the machine; returns registers, memory diffs and anything the restore can't cover.", "{\"kind\": \"far16\", \"segment\": 4096, \"offset\": 256, \"cases\": [{\"registers\": {\"eax\": 10}}], \"ranges\": [{\"start\": 131072, \"end\": 143360}]}"],
 
   ["debug_map_set_base", false, "Ghidra address mapping", "debugger", "Anchor the mapping at one known correspondence point, e.g. the entry point.", "{\"ghidra_address\": 256, \"live_segment\": 4660, \"live_offset\": 256}"],
+  ["debug_map_delete", false, "Ghidra address mapping", "debugger", "Remove one range by label, or all if label is omitted. Ranges persist in one map shared by every program, so clear a previous program's before mapping a new one.", "{\"label\": \"main\"}"],
   ["debug_map_to_live", true, "Ghidra address mapping", "debugger", "Ghidra address to segment:offset.", "{\"ghidra_address\": 336}"],
   ["debug_map_to_ghidra", true, "Ghidra address mapping", "debugger", "Segment:offset to Ghidra address; refuses rather than guessing if the segment doesn't match the anchor.", "{\"live_segment\": 4660, \"live_offset\": 336}"],
   ["debug_map_status", true, "Ghidra address mapping", "debugger", "The current mapping, if any; flags a stale (unanchored) range reloaded from disk.", "{}"],
   ["debug_map_auto", false, "Ghidra address mapping", "debugger", "Anchor automatically: give a Ghidra-style byte pattern plus the Ghidra address it corresponds to; locates it live and derives the anchor.", "{\"pattern\": \"8B 46 ?? 50 E8\", \"ghidra_address\": 4211, \"ghidra_start\": 256, \"ghidra_end\": 8192, \"label\": \"main\"}"],
 
-  ["debug_symbols_load", false, "Symbols", "debugger", "Load function/global names by pasting raw output from a Ghidra MCP server's list_functions/list_globals.", "{\"text\": \"<pasted Ghidra tool output>\"}"],
+  ["debug_symbols_load", false, "Symbols", "debugger", "Load function/global names by pasting raw output from a Ghidra MCP server's list_functions/list_globals. Merges into the existing table; debug_symbols_clear starts fresh.", "{\"text\": \"<pasted Ghidra tool output>\"}"],
   ["debug_symbols_status", true, "Symbols", "debugger", "How many symbols are currently loaded.", "{}"],
+  ["debug_symbols_clear", false, "Symbols", "debugger", "Drop every loaded symbol, e.g. before loading a different program's.", "{}"],
 
   ["script_load", false, "Scripts", null, "Load sandboxed Lua and start it immediately unless start:false. Rejected while a script is already running.", "{\"script\": \"dosbox.type('hello')\"}"],
   ["script_start", false, "Scripts", null, "Start a script loaded with start:false.", "{}"],

@@ -383,3 +383,73 @@ class TestConfigTemplate:
         path.write_text("port = 9000\n", encoding="utf-8")
         with pytest.raises(FileExistsError):
             write_config_template(path)
+
+
+class TestTildeExpansion:
+    """`~` in binary/token_file/DOSBOX_TOKEN_FILE means the home
+    directory, as the config template itself shows - a literal "~"
+    path never exists. mount policy entries stay strict (not expanded)."""
+
+    @pytest.fixture
+    def home(self, tmp_path, monkeypatch):
+        home = tmp_path / "home"
+        home.mkdir()
+        monkeypatch.setenv("HOME", str(home))
+        return home
+
+    def _load(self, tmp_path, monkeypatch, text):
+        toml = tmp_path / "config.toml"
+        toml.write_text(text, encoding="utf-8")
+        monkeypatch.setenv("DOSBOX_MCP_CONFIG", str(toml))
+        return Config.load()
+
+    def test_binary_expanded(self, home, tmp_path, monkeypatch):
+        cfg = self._load(tmp_path, monkeypatch, 'binary = "~/bin/dosbox"\n')
+        assert cfg.binary == home / "bin" / "dosbox"
+
+    def test_token_file_expanded_and_read(self, home, tmp_path, monkeypatch):
+        monkeypatch.delenv("DOSBOX_TOKEN_FILE", raising=False)
+        (home / "tok").write_text("t0ken\n", encoding="utf-8")
+        cfg = self._load(tmp_path, monkeypatch, 'token_file = "~/tok"\n')
+        assert cfg.token_file == home / "tok"
+        assert cfg.token == "t0ken"
+
+    def test_env_token_file_expanded_and_read(self, home, tmp_path, monkeypatch):
+        (home / "envtok").write_text("envt0ken\n", encoding="utf-8")
+        monkeypatch.setenv("DOSBOX_TOKEN_FILE", "~/envtok")
+        cfg = self._load(tmp_path, monkeypatch, "")
+        assert cfg.token_file == home / "envtok"
+        assert cfg.token == "envt0ken"
+
+    def test_resolved_token_path_expands_env(self, home, monkeypatch):
+        from dosbox_mcp.config import read_token, resolved_token_path
+        (home / "envtok").write_text("envt0ken\n", encoding="utf-8")
+        monkeypatch.setenv("DOSBOX_TOKEN_FILE", "~/envtok")
+        assert resolved_token_path() == home / "envtok"
+        assert read_token() == "envt0ken"
+
+    def test_unexpandable_user_rejected_as_invalid(self, home, tmp_path,
+                                                   monkeypatch):
+        with pytest.raises(ValueError, match="binary"):
+            self._load(tmp_path, monkeypatch,
+                       'binary = "~no_such_user_dosbox_mcp/dosbox"\n')
+
+    def test_update_config_file_writes_what_the_user_typed(self, home,
+                                                           tmp_path):
+        path = tmp_path / "config.toml"
+        update_config_file(path, {"token_file": "~/tok",
+                                  "binary": "~/bin/dosbox"})
+        content = path.read_text(encoding="utf-8")
+        assert 'token_file = "~/tok"' in content
+        assert 'binary = "~/bin/dosbox"' in content
+        assert str(home) not in content
+
+    @pytest.mark.parametrize("key", ["mount_allowed_bases",
+                                     "mount_allowed_image_roots"])
+    def test_mount_policy_entries_not_expanded(self, key, home, tmp_path,
+                                               monkeypatch):
+        # Conservative on purpose: these entries go verbatim into the
+        # engine's own config and must match a caller's raw path.
+        (home / "games").mkdir()
+        with pytest.raises(ValueError, match="starts with ~"):
+            self._load(tmp_path, monkeypatch, f'{key} = ["~/games"]\n')

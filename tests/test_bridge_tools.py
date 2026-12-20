@@ -7,9 +7,16 @@ import json
 import mcp.types as types
 import pytest
 
+from dosbox_mcp.client import DosboxError
 from dosbox_mcp.config import Config
-from dosbox_mcp.connection import Connection, NotConnected
-from dosbox_mcp.lifecycle import LifecycleError, SpawnError
+from dosbox_mcp.connection import (
+    BadRequest,
+    CallTimedOut,
+    Connection,
+    EngineRestarted,
+    NotConnected,
+)
+from dosbox_mcp.lifecycle import AlreadyExited, LifecycleError, SpawnError
 from dosbox_mcp.protocol import BRIDGE_PROTOCOL
 from dosbox_mcp.server import build_server
 from dosbox_mcp.tools.bridge import (
@@ -51,6 +58,8 @@ class FakeConn:
 
     def get(self, path, **kwargs):
         assert path == "/openapi.json"
+        if isinstance(self.spec, BaseException):
+            raise self.spec
         return self.spec
 
 
@@ -177,9 +186,28 @@ class TestStartStop:
         assert "stopped" in text.lower()
 
     def test_stop_refusal_passes_through(self):
-        result = _stop(FakeConn(), FakeManager(running=False))
+        conn = FakeConn()
+        result = _stop(conn, FakeManager(running=False))
         assert _is_error(result)
         assert "no managed instance" in _text(result)
+        # Nothing was managed: the connection may be attached to an
+        # external instance and must be left alone.
+        assert conn.detached == 0
+
+    def test_stop_of_an_already_exited_child_still_detaches(self):
+        # The child died on its own: stop() reports that truthfully, but
+        # the connection must not stay pointed at the dead engine.
+        conn = FakeConn()
+        manager = FakeManager(running=True)
+
+        def exited():
+            raise AlreadyExited("the managed instance (pid 4242) had "
+                                "already exited on its own (code 1)")
+        manager.stop = exited
+        result = _stop(conn, manager)
+        assert _is_error(result)
+        assert "already exited" in _text(result)
+        assert conn.detached == 1
 
 
 class TestLogs:
@@ -289,6 +317,56 @@ class TestSwagger:
         conn.spec = {"paths": {"/api/v1/hello": {}}}
         payload = json.loads(_text(_swagger(conn)))
         assert payload["unknown_to_protocol"] == []
+
+
+class TestSwaggerErrors:
+    """bridge_swagger registers unguarded, so it must map every call
+    failure itself - each used to escape as a raw exception."""
+
+    @pytest.mark.parametrize("exc, code_text", [
+        (NotConnected("nothing answers"), "nothing answers"),
+        (DosboxError(404, "not_found", "no such route", False,
+                     route="GET /openapi.json"), "no such route"),
+        (DosboxError(401, "unauthorized", "bad token", False,
+                     route="GET /openapi.json"), "bad token"),
+        (CallTimedOut("GET /openapi.json timed out"), "timed out"),
+        (BadRequest("request could not be sent"), "could not be sent"),
+        (EngineRestarted("a", "b"), "engine restarted"),
+    ])
+    def test_call_errors_become_error_results(self, exc, code_text):
+        conn = FakeConn()
+        conn.spec = exc
+        result = _swagger(conn)
+        assert _is_error(result)
+        text = _text(result)
+        assert text.startswith("[bridge_swagger")
+        assert code_text in text
+
+    def test_404_names_the_route(self):
+        conn = FakeConn()
+        conn.spec = DosboxError(404, "not_found", "no such route", False,
+                                route="GET /openapi.json")
+        text = _text(_swagger(conn))
+        assert "GET /openapi.json" in text
+
+    @pytest.mark.parametrize("spec", [
+        [1, 2],
+        "openapi",
+        b"<html></html>",
+        {"paths": ["/api/v1/status"]},
+    ])
+    def test_non_object_spec_is_an_error(self, spec):
+        conn = FakeConn()
+        conn.spec = spec
+        result = _swagger(conn)
+        assert _is_error(result)
+        assert "not an OpenAPI document" in _text(result)
+
+    def test_spec_without_paths_is_an_empty_digest(self):
+        conn = FakeConn()
+        conn.spec = {"openapi": "3.0.0"}
+        payload = json.loads(_text(_swagger(conn)))
+        assert payload["routes"] == 0
 
 
 class TestRegistration:

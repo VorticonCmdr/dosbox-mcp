@@ -83,10 +83,11 @@ def test_all_tools_registered_regardless_of_features():
               "debug_backtrace", "debug_step_out", "debug_call"):
         assert t in names
     for t in ("debug_map_set_base", "debug_map_auto", "debug_map_to_live",
-              "debug_map_to_ghidra", "debug_map_status"):
+              "debug_map_to_ghidra", "debug_map_status", "debug_map_delete"):
         assert t in names
     assert "debug_symbols_load" in names
     assert "debug_symbols_status" in names
+    assert "debug_symbols_clear" in names
     assert "drive_list" in names
     assert "mount_status" in names
     assert "mount_images" in names
@@ -125,6 +126,10 @@ class TestCapabilityModes:
         assert "drive_mount" not in names
         assert "mount_lock" not in names
         assert "port_write" not in names
+        # port_read reads like a pure query but an IN on many ports
+        # changes device state (0x3DA's attribute flip-flop, 0x60's
+        # keyboard byte, UART/sound status latches) - full mode only.
+        assert "port_read" not in names
         assert "mem_allocations" in names
         assert "mem_alloc" not in names
         assert "mem_free" not in names
@@ -175,15 +180,18 @@ class TestCapabilityModes:
         assert "record_stop" in names
         assert "recording_delete" in names
         assert "mouse_set_position" in names
-        assert "script_load" in names
-        assert "script_start" in names
+        assert "script_stop" in names
         assert "video_capture_start" in names
         assert "drive_swap" in names
-        assert "drive_mount" in names
-        assert "mount_lock" in names
+        # Full-only: Lua can write guest memory, drive_mount exposes a
+        # host directory, mount_lock is irreversible.
+        for name in ("script_load", "script_start", "drive_mount", "mount_lock"):
+            assert name not in names
+            assert name in _build(mode="full").registered_tool_names()
         assert "mem_write" not in names
         assert "freeze_set" not in names
         assert "port_write" not in names
+        assert "port_read" not in names
         assert "cpu_write_register" not in names
         assert "mem_snapshot" not in names
         assert "mem_diff" not in names
@@ -195,6 +203,7 @@ class TestCapabilityModes:
         names = _build(mode="full").registered_tool_names()
         assert "mem_write" in names
         assert "port_write" in names
+        assert "port_read" in names
         assert "freeze_set" in names
         assert "debug_map_auto" in names
         assert "mem_snapshot" in names
@@ -266,6 +275,10 @@ class TestRiskTaxonomy:
         tools = {t.name: t for t in _list_tools(_build(mode="full"))}
         assert tools["mem_write"].annotations.idempotentHint is True
         assert tools["input_type"].annotations.idempotentHint is False
+        # port_read is classed as a mutation (a port read can change
+        # device state) and, like port_write, not idempotent.
+        assert tools["port_read"].annotations.readOnlyHint is not True
+        assert tools["port_read"].annotations.idempotentHint is False
         # Warping to the same (x, y) twice leaves the same end state -
         # genuinely idempotent, unlike input_type/input_key.
         assert tools["mouse_set_position"].annotations.idempotentHint is True
@@ -490,6 +503,36 @@ class TestGhidraToolsDontNeedAConnection:
             "ghidra_start": 0, "ghidra_end": 0x10, "label": "x",
         })
         assert not is_error, text
+
+    def test_delete_and_symbols_clear_work_with_no_connection(self, monkeypatch, tmp_path):
+        server = self._disconnected_server(monkeypatch, tmp_path)
+        _call(server, "debug_map_set_base", {
+            "ghidra_address": 0, "live_segment": 0x1000, "live_offset": 0,
+            "ghidra_start": 0, "ghidra_end": 0x10, "label": "x",
+        })
+        is_error, text = _call(server, "debug_map_delete", {"label": "x"})
+        assert not is_error, text
+        assert json.loads(text)["remaining"] == 0
+        is_error, text = _call(server, "debug_symbols_clear", {})
+        assert not is_error, text
+
+    def test_a_map_refusal_is_flagged_is_error_through_dispatch(self, monkeypatch, tmp_path):
+        server = self._disconnected_server(monkeypatch, tmp_path)
+        is_error, text = _call(server, "debug_map_delete", {"label": "nope"})
+        assert is_error
+        assert text.startswith("[debug_map_delete] ")
+        is_error, text = _call(server, "debug_map_to_live", {"ghidra_address": 0})
+        assert is_error
+        assert "no range covers" in text
+
+    @pytest.mark.parametrize("mode", ["observe", "interact", "full"])
+    def test_delete_and_symbols_clear_are_registered_in_every_mode(self, mode):
+        # Pure local bookkeeping (risk="mutate_host"), like set_base and
+        # symbols_load - observe mode must still be able to undo them.
+        names = _build(mode=mode).registered_tool_names()
+        for t in ("debug_map_set_base", "debug_map_delete",
+                  "debug_symbols_load", "debug_symbols_clear"):
+            assert t in names
 
     def test_debug_map_auto_does_need_a_connection(self, monkeypatch, tmp_path):
         # The one tool in this module that genuinely talks to the engine

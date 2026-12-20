@@ -221,7 +221,8 @@ def register_drive(server, client, add_tool, feature=None):
         ),
         risk="mutate_guest",
         title="Mount Directory",
-        interact_ok=True,
+        # Full mode only, not interact: exposes a host directory to the
+        # guest read-write.
         schema={
             "type": "object",
             "additionalProperties": False,
@@ -261,7 +262,8 @@ def register_drive(server, client, add_tool, feature=None):
         ),
         risk="destructive",
         title="Lock Mount Configuration",
-        interact_ok=True,
+        # Full mode only, not interact: irreversible for the life of the
+        # engine process.
         schema={"type": "object", "properties": {}},
         handler=lambda args: _mount_lock(client),
         feature=feature,

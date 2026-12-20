@@ -127,7 +127,9 @@ These work whether or not an engine is connected.
   segment, eip, flags (feature: cpu_registers). `{}`
 - **cpu_write_register** - write a CPU register (feature: cpu_control).
   `{"register": "eax", "value": 0}`
-- **port_read** (read-only) - read an x86 I/O port (feature: port_io).
+- **port_read** - read an x86 I/O port (feature: port_io). Not
+  read-only: many ports change device state when read (0x3DA, 0x60,
+  UART/sound status), so it needs full mode.
   `{"port": 968, "width": 1}`
 - **port_write** - write an x86 I/O port (feature: port_io).
   `{"port": 968, "value": 1, "width": 1}`
@@ -208,6 +210,11 @@ address - anchoring absorbs that automatically.
   the anchor. `{"live_segment": 4660, "live_offset": 336}`
 - **debug_map_status** (read-only) - the current mapping, if any; flags
   a stale (unanchored) range reloaded from disk. `{}`
+- **debug_map_delete** - remove one range by `label`, or every range if
+  `label` is omitted. Ranges persist in one map shared by every
+  program, and a span overlapping a differently-labeled range is
+  refused - clear the previous program's ranges before mapping a new
+  one. `{"label": "main"}`
 - **debug_map_auto** - anchor automatically: give the same Ghidra-style
   byte pattern mem_scan takes plus the Ghidra address it corresponds
   to, and this locates it live (optionally narrowing the scan range)
@@ -223,9 +230,12 @@ address - anchoring absorbs that automatically.
   `list_functions_enhanced`. Adds a `symbol` field to disassembly,
   debugger stop records, backtrace frames, and the DOS memory map.
   Requires an anchored mapping range first (see debug_map_set_base).
+  Merges into the existing table; debug_symbols_clear starts fresh.
   `{"text": "<pasted Ghidra tool output>"}`
 - **debug_symbols_status** (read-only) - how many symbols are
   currently loaded. `{}`
+- **debug_symbols_clear** - drop every loaded symbol, e.g. before
+  loading a different program's. `{}`
 
 ## Scripts (the escape hatch)
 

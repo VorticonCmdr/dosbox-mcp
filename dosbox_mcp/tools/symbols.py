@@ -9,8 +9,8 @@
 # store would mean a large, untrusted-name payload retained in
 # emulator memory for metadata with zero emulator-side semantics, and
 # would stop working on a stock (non-debugger) build for no reason -
-# this module works everywhere, same as tools/ghidra.py's four
-# pure-arithmetic tools.
+# this module works everywhere, same as tools/ghidra.py's pure
+# client-side tools.
 #
 # debug_symbols_load accepts whatever text an agent got back from
 # calling the Ghidra MCP server's own list_functions/list_globals/
@@ -90,9 +90,13 @@ def register(server, client, add_tool, feature=None):
             "reachable through the same Ghidra<->live translation "
             "those establish, so load the range(s) covering these "
             "addresses before or after loading symbols, either order "
-            "works. Calling this again adds to the existing table "
+            "works. Calling this again merges into the existing table "
             "(re-loading the same name/address updates it); it does "
-            "not replace what's already loaded. Lines/entries this "
+            "not replace what's already loaded - call "
+            "debug_symbols_clear first to start fresh, e.g. when "
+            "switching to a different program, whose addresses the "
+            "previous program's symbols would otherwise keep "
+            "annotating. Lines/entries this "
             "can't parse are silently skipped, not a load failure - "
             "check the returned 'loaded'/'skipped_lines' counts, and "
             "'dropped_at_cap' (present only when nonzero) for entries "
@@ -119,6 +123,24 @@ def register(server, client, add_tool, feature=None):
             "required": ["text"],
         },
         handler=lambda args: _load(state, args),
+        feature=None,
+        needs_connection=False,
+    )
+
+    add_tool(
+        name="debug_symbols_clear",
+        description=(
+            "Drop every loaded symbol (debug_symbols_load), so addresses "
+            "stop being annotated with names from a previous program. "
+            "Ghidra address-mapping ranges are separate and untouched - "
+            "see debug_map_delete. Returns how many symbols were "
+            "dropped."
+        ),
+        risk="mutate_host",
+        title="Clear Symbols",
+        idempotent=True,
+        schema={"type": "object", "additionalProperties": False, "properties": {}},
+        handler=lambda args: _clear(state),
         feature=None,
         needs_connection=False,
     )
@@ -276,6 +298,19 @@ def _load(state, args):
     if dropped_at_cap:
         result["dropped_at_cap"] = dropped_at_cap
     return [types.TextContent(type="text", text=json.dumps(result))]
+
+
+def _clear(state):
+    # Mutated in place, not rebound: make_annotator's closure holds this
+    # same dict, so replacing state wholesale would leave annotation
+    # reading the old table.
+    dropped = len(state["symbols"])
+    state["symbols"].clear()
+    state["sorted_addrs"] = []
+    return [types.TextContent(type="text", text=json.dumps({
+        "cleared": dropped,
+        "total_symbols": 0,
+    }))]
 
 
 def _status(state):

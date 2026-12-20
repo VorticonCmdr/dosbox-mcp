@@ -1075,3 +1075,68 @@ class TestDosboxErrorThroughGuard:
         assert isinstance(result, types.CallToolResult)
         assert result.isError
         assert "dosbox_status" in result.content[0].text
+
+
+class TestNotAnEngine:
+    """Something other than the engine answers 200 on the info route.
+    Every shape must surface as NotConnected (an error result through
+    guard), never as a raw AttributeError/ValueError, and leave the
+    connection detached."""
+
+    @staticmethod
+    def _conn(response):
+        config = Config(base_url="http://127.0.0.1:8386", token=TOKEN)
+
+        def handler(request):
+            if request.url.path == "/api/v1/dosbox/info":
+                return response()
+            return httpx.Response(404, json={"error": "not found"})
+        return Connection(config, transport=httpx.MockTransport(handler))
+
+    CASES = {
+        "html": lambda: httpx.Response(
+            200, content=b"<html>hello</html>",
+            headers={"content-type": "text/html"}),
+        "json_list": lambda: httpx.Response(200, json=[1, 2, 3]),
+        "invalid_json": lambda: httpx.Response(
+            200, content=b"{not json",
+            headers={"content-type": "application/json"}),
+        "json_string": lambda: httpx.Response(200, json="engine"),
+    }
+
+    @pytest.mark.parametrize("case", sorted(CASES))
+    def test_ensure_connected_raises_not_connected(self, case):
+        conn = self._conn(self.CASES[case])
+        with pytest.raises(NotConnected,
+                           match="does not look like a dosbox-automation engine"):
+            conn.ensure_connected()
+        assert not conn.connected
+        assert conn.engine_info == {}
+
+    @pytest.mark.parametrize("case", sorted(CASES))
+    def test_guard_returns_an_error_result(self, case):
+        conn = self._conn(self.CASES[case])
+        result = guard(conn, lambda args: "unreachable", tool_name="t")({})
+        assert isinstance(result, types.CallToolResult)
+        assert result.isError
+        assert "does not look like a dosbox-automation engine" in \
+            result.content[0].text
+        assert not conn.connected
+
+    @pytest.mark.parametrize("case", sorted(CASES))
+    def test_attach_exact_raises_not_connected(self, case):
+        conn = self._conn(self.CASES[case])
+        with pytest.raises(NotConnected,
+                           match="does not look like a dosbox-automation engine"):
+            conn.attach_exact(TOKEN)
+        assert not conn.connected
+
+    def test_invalid_json_message_names_the_problem(self):
+        conn = self._conn(self.CASES["invalid_json"])
+        with pytest.raises(NotConnected, match="not valid JSON"):
+            conn.ensure_connected()
+
+    def test_html_message_names_the_problem(self):
+        conn = self._conn(self.CASES["html"])
+        with pytest.raises(NotConnected, match="non-JSON content"):
+            conn.ensure_connected()
