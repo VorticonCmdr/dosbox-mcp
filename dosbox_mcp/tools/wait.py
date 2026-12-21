@@ -3,7 +3,19 @@
 #
 
 import json
+import re
 
+from ..connection import to_error_result
+
+# ParseHexHash (src/webserver/wait.cpp) takes exactly 16 hex digits.
+# screen_text prints the hash as "hash 0x<16 digits>", so the prefix is
+# accepted here and taken off before the request goes out.
+_BASELINE_HASH_PATTERN = "^(0[xX])?[0-9A-Fa-f]{16}$"
+# fullmatch on the handler side: "$" alone also matches before a
+# trailing newline.
+_BASELINE_HASH_RE = re.compile("(0[xX])?[0-9A-Fa-f]{16}")
+# "count must be between 1 and 100000" (wait.cpp).
+MAX_WAIT_FRAMES = 100000
 
 def register(server, client, add_tool, feature=None):
     add_tool(
@@ -18,11 +30,13 @@ def register(server, client, add_tool, feature=None):
             "screen_change (current hash differs from baseline_hash - "
             "source 'text' (default) takes the hash from screen_text's "
             "header, source 'frame' the frame_hash from screen_info, or "
-            "either takes the hash a previous wait_for returned; an HTTP "
-            "ETag from those routes is a different value and does not "
-            "work), frames (count "
-            "frames from now), replay_done, memory (addr/width/value/op, "
-            "width is 1/2/4, op is eq/ne/lt/gt/le/ge, default eq; an "
+            "either takes the hash a previous wait_for returned; 16 hex "
+            "digits, with or without the 0x screen_text prints in "
+            "front; an HTTP ETag from those routes is a different value "
+            "and does not work), frames (count frames from now, "
+            f"1-{MAX_WAIT_FRAMES}), replay_done, memory "
+            "(addr/width/value/op, width is 1/2/4, op is "
+            "eq/ne/lt/gt/le/ge, default eq, value is unsigned; an "
             "address the guest has paged out just counts as not met), "
             "stopped (debugger builds only), script_done, program "
             "(pattern match, or waits for the program name to change if "
@@ -68,9 +82,11 @@ def register(server, client, add_tool, feature=None):
                 },
                 "baseline_hash": {
                     "type": "string",
+                    "pattern": _BASELINE_HASH_PATTERN,
                     "description": (
-                        "16-hex-char hash to wait for a change from. "
-                        "Required for 'screen_change'."
+                        "16-hex-digit hash to wait for a change from, "
+                        "optionally prefixed 0x as in screen_text's "
+                        "header. Required for 'screen_change'."
                     ),
                 },
                 "source": {
@@ -80,7 +96,12 @@ def register(server, client, add_tool, feature=None):
                 },
                 "count": {
                     "type": "integer",
-                    "description": "Frames to wait for, relative to now. Required for 'frames'.",
+                    "minimum": 1,
+                    "maximum": MAX_WAIT_FRAMES,
+                    "description": (
+                        "Frames to wait for, relative to now "
+                        f"(1-{MAX_WAIT_FRAMES}). Required for 'frames'."
+                    ),
                 },
                 "addr": {
                     "type": "integer",
@@ -95,7 +116,13 @@ def register(server, client, add_tool, feature=None):
                 },
                 "value": {
                     "type": "integer",
-                    "description": "Value to compare against. Required for 'memory'.",
+                    "minimum": 0,
+                    "maximum": 0xFFFFFFFF,
+                    "description": (
+                        "Unsigned value to compare against "
+                        "(0..0xFFFFFFFF, the widest read). Required "
+                        "for 'memory'."
+                    ),
                 },
                 "op": {
                     "type": "string",
@@ -112,9 +139,20 @@ def register(server, client, add_tool, feature=None):
 def _wait_for(client, args):
     import mcp.types as types
 
+    body = dict(args)
+    baseline_hash = body.get("baseline_hash")
+    if baseline_hash is not None:
+        if (not isinstance(baseline_hash, str)
+                or not _BASELINE_HASH_RE.fullmatch(baseline_hash)):
+            return to_error_result(
+                "baseline_hash must be 16 hex digits, optionally "
+                f"prefixed 0x, got {baseline_hash!r}",
+                tool="wait_for", code="invalid_argument")
+        body["baseline_hash"] = baseline_hash[-16:]
+
     timeout_ms = args.get("timeout_ms", 5000)
     # httpx's timeout needs slack over the server-side deadline so the
     # engine's own timeout fires first, not the transport's.
-    result = client.post("/api/v1/wait", json=args,
+    result = client.post("/api/v1/wait", json=body,
                          timeout=(timeout_ms / 1000.0) + 5.0)
     return [types.TextContent(type="text", text=json.dumps(result, indent=2))]

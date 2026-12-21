@@ -42,6 +42,28 @@ capability switched off (or was compiled without it). `bridge_status`
 lists the features the running build reports. This is not a bug in the
 bridge; it is the engine telling you the truth about itself.
 
+## "Token is missing the '...' scope" / 403 on attach
+
+The engine's `webserver_token_scopes` setting restricts what its token
+may do, and this call is outside it. The README's "Engine token
+scopes" table says which scope each tool needs. Only whoever runs the
+engine can change the setting.
+
+The bridge still attaches with a token that lacks `read`;
+`bridge_status` then shows `features_known: false` and each tool
+succeeds or fails on the engine's say-so. Other 403s on attach name
+their cause in `error_code`: `forbidden_host` (point the bridge at
+127.0.0.1 or localhost), `forbidden_origin` and `forbidden_fetch_site`
+(something between the bridge and the engine adds browser headers).
+
+## Reading an error
+
+Every failed call ends with one line like
+`[error_code=outside_whitelist http_status=400 retryable=false]`.
+`error_code` is the thing to act on: two failures can share a message
+and still differ there. The README's "Errors" section has the full
+shape.
+
 ## The agent cannot see a tool at all
 
 Two possibilities:

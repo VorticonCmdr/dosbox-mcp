@@ -4,7 +4,10 @@
 
 import json
 
+import pytest
+
 from dosbox_mcp.tools.input import (
+    MAX_TYPED_TEXT_CHARS,
     _input_key,
     _input_sequence,
     _input_type,
@@ -259,3 +262,70 @@ def test_recording_delete_url_encodes_the_name():
 
     assert client.last_method == "delete"
     assert client.last_path == "/api/v1/input/recordings/a%20b"
+
+
+def test_input_type_counts_bytes_not_characters():
+    # 4096 two-byte characters pass the schema's maxLength (characters)
+    # but are 8192 bytes, twice what the engine takes.
+    client = _FakeClient({"status": "ok"})
+    result = _input_type(client, {"text": "\u00e9" * MAX_TYPED_TEXT_CHARS})
+    assert result.isError
+    assert "8192 bytes" in result.content[0].text
+    assert result.structuredContent["error_code"] == "invalid_argument"
+    assert client.last_path is None
+
+
+def test_input_type_accepts_text_at_the_byte_limit():
+    client = _FakeClient({"status": "ok"})
+    _input_type(client, {"text": "a" * MAX_TYPED_TEXT_CHARS})
+    assert client.last_path == "/api/v1/input/type"
+    half = MAX_TYPED_TEXT_CHARS // 2
+    _input_type(client, {"text": "\u00e9" * half})
+    assert len(client.last_kwargs["json"]["text"]) == half
+
+
+def test_input_type_refuses_one_byte_over_the_limit():
+    client = _FakeClient({"status": "ok"})
+    text = "a" * (MAX_TYPED_TEXT_CHARS - 1) + "\u00e9"
+    assert _input_type(client, {"text": text}).isError
+    assert client.last_path is None
+
+
+@pytest.mark.parametrize("key", ["KBD_NONE", "kbd_none", "KBD_None"])
+def test_input_key_refuses_the_no_key_placeholder(key):
+    client = _FakeClient({"status": "ok"})
+    result = _input_key(client, {"key": key})
+    assert result.isError
+    assert "presses nothing" in result.content[0].text
+    assert client.last_path is None
+
+
+def test_input_sequence_refuses_an_event_with_the_no_key_placeholder():
+    client = _FakeClient({"status": "ok"})
+    result = _input_sequence(client, {"events": [
+        {"key": "KBD_a"},
+        {"type": "key", "key": "KBD_NONE", "pressed": False},
+    ]})
+    assert result.isError
+    assert result.structuredContent["tool"] == "input_sequence"
+    assert client.last_path is None
+
+
+def test_input_sequence_still_sends_ordinary_keys_and_mouse_events():
+    client = _FakeClient({"status": "ok"})
+    events = [{"key": "KBD_a"}, {"type": "mouse_move", "x_rel": 1, "y_rel": 0}]
+    _input_sequence(client, {"events": events})
+    assert client.last_kwargs["json"] == {"events": events}
+
+
+def test_no_tool_text_offers_the_no_key_placeholder():
+    from dosbox_mcp.tools import input as input_tools
+
+    seen = []
+
+    def add_tool(name, description="", schema=None, **kwargs):
+        seen.append(description + json.dumps(schema))
+
+    input_tools.register(server=None, client=None, add_tool=add_tool)
+    assert seen
+    assert not any("KBD_NONE" in text for text in seen)

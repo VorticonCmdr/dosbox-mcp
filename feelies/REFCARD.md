@@ -51,8 +51,9 @@ These work whether or not an engine is connected.
   `x_norm`/`y_norm` (0.0-1.0 of the screen); each pair goes together
   and the last two cannot be combined. `frame` goes on every event or
   on none (400 otherwise). The events of a record_stop result can be
-  passed back unchanged. 503 `event_queue_full` means nothing was
-  sent; retry shortly.
+  passed back unchanged, apart from any whose key is the placeholder
+  `KBD_NONE`: it is not a key and is refused, so drop those events.
+  503 `event_queue_full` means nothing was sent; retry shortly.
   `{"events": [{"key": "KBD_up"}, {"key": "KBD_enter", "delay_ms": 100}]}`
   or `{"recording": "install-run-1"}`
 - **input_type** - type a string, paced so the keyboard buffer keeps
@@ -88,11 +89,15 @@ These work whether or not an engine is connected.
 
 ## Memory (feature: memory)
 
-- **mem_read** (read-only) - read guest physical memory; returns base64
-  plus register state. `{"offset": 4660, "length": 64}`
+- **mem_read** (read-only) - read guest memory at a linear offset or
+  at segment:offset. Returns `addr` and the bytes as base64, or as a
+  `view` (`hex`, `bytes`, `words`, `dwords`, `text`). The register
+  snapshot comes only with `include_registers: true`.
+  `{"offset": 4660, "length": 64}`
 - **mem_write** - write bytes to guest memory. Optional `expected`
   performs a compare-and-swap, refusing the write if the current bytes
-  don't match. `{"offset": 4660, "data": "AAECAw=="}`
+  don't match; with a scoped engine token that form needs the read
+  scope too. `{"offset": 4660, "data": "AAECAw=="}`
 - **mem_search** (read-only) - scan a range for a value (width 1/2/4).
   `{"start": 0, "end": 655360, "value": 100, "width": 2}`
 - **mem_scan** (read-only) - scan a range for a masked byte signature,
@@ -100,8 +105,9 @@ These work whether or not an engine is connected.
   and `??` wildcards, 1-256 tokens, at least one fixed byte.
   `{"pattern": "8B 46 ?? 50 E8", "start": 0, "end": 1048576}`
 - **dos_memory_map** (read-only) - walk the DOS MCB chain: which PSP
-  owns which block; free/largest-free byte summary. `detail:true` for
-  raw internals. `{}`
+  owns which block; free/largest-free byte summary. A block's `type`
+  is the letter `M`, or `Z` for the last one. `detail:true` for raw
+  internals. `{}`
 - **dos_ems_status** (read-only) - guest-visible EMS state: driver
   enabled, total/free 16KB pages, and every active handle's name, page
   count, and current page-frame mapping. `{}`
@@ -121,9 +127,9 @@ These work whether or not an engine is connected.
   `area` is `CONV` (default), `UMA`, or `XMS` (best-fit only). The
   block belongs to the system, not to the running program, and stays
   until mem_free. `{"size": 1024, "area": "CONV"}`
-- **mem_free** - free a block previously returned by mem_alloc. Refuses
-  (`owner_changed`) if the guest has since freed or changed the block.
-  `{"addr": 4660}`
+- **mem_free** - free a block previously returned by mem_alloc;
+  answers `{status, addr}`. Refuses (`owner_changed`) if the guest has
+  since freed or changed the block. `{"addr": 4660}`
 - **mem_allocations** (read-only) - this API's own live allocations,
   plus free-memory totals per area. Blocks the guest freed or changed
   drop off the list. `{}`
@@ -178,12 +184,14 @@ PROTOCOL.md.
 - **debug_run_to** - run until execution reaches segment:offset (a
   one-shot breakpoint). Same "stop happens later" shape as step_over.
   The one-shot breakpoint goes away at the next stop of any kind.
+  `offset` is 32-bit here and on breakpoints, watches and
+  debug_disassemble, for protected-mode code.
   `{"segment": 4660, "offset": 256}`
 - **debug_step_out** - run until the current frame returns, via a
   backtrace-derived return address. `no_confident_caller_frame` (not an
   error) if the backtrace can't resolve the caller with high
   confidence. `{}`
-- **debug_wait** - block until the debugger stops again (breakpoint,
+- **debug_wait** (read-only) - block until the debugger stops again (breakpoint,
   pause, or step), or timeout_ms elapses - one call instead of polling
   debug_status. Pass `since_stop_id` from a prior stop so one that
   already happened isn't missed. Without it: the current stop when
@@ -214,11 +222,19 @@ PROTOCOL.md.
 - **debug_backtrace** (read-only) - best-effort SS:BP call-stack walk
   from the current CS:EIP, with per-frame confidence. Also works on any
   build. `{"max_frames": 8}`
+- **debug_call** - run a guest routine from the paused state, once
+  per case, and restore the machine afterwards; returns registers,
+  memory diffs for the given `ranges` and anything the restore can't
+  cover (`unrestored`). `kind` is `far16`/`near16` in real mode,
+  `near32` in protected mode. Has its own feature flag, `debug_call`.
+  `{"kind": "far16", "segment": 4096, "offset": 256, "cases": [{"registers": {"eax": 10}}], "ranges": [{"start": 131072, "end": 143360}]}`
 
-## Ghidra address mapping (feature: debugger)
+## Ghidra address mapping (no feature flag)
 
 Bridge-side arithmetic only - no engine call, no dependency on Ghidra
-itself. Anchors a Ghidra static address against a live segment:offset
+itself, so these work on any engine build and in every capability
+mode (debug_map_auto is the exception: it scans live memory, so it
+needs the memory feature and full mode). Anchors a Ghidra static address against a live segment:offset
 (get the latter from `cpu_read_registers`) so the two tools' addresses
 translate directly. Exact for .COM programs and single-segment .EXE
 programs. Don't expect the raw numbers to already match before
@@ -228,8 +244,10 @@ typically lands at 0000:0000, a constant 0x100 below every live
 address - anchoring absorbs that automatically.
 
 - **debug_map_set_base** - anchor the mapping at one known
-  correspondence point, e.g. the entry point.
-  `{"ghidra_address": 256, "live_segment": 4660, "live_offset": 256}`
+  correspondence point, e.g. the entry point, for the Ghidra span
+  `ghidra_start` (inclusive) to `ghidra_end` (exclusive) under a
+  `label`. All six fields are required.
+  `{"ghidra_address": 256, "live_segment": 4660, "live_offset": 256, "ghidra_start": 0, "ghidra_end": 65536, "label": "main"}`
 - **debug_map_to_live** (read-only) - Ghidra address -> segment:offset.
   `{"ghidra_address": 336}`
 - **debug_map_to_ghidra** (read-only) - segment:offset -> Ghidra
@@ -250,7 +268,10 @@ address - anchoring absorbs that automatically.
   since it reads live engine memory.
   `{"pattern": "8B 46 ?? 50 E8", "ghidra_address": 4211, "ghidra_start": 256, "ghidra_end": 8192, "label": "main"}`
 
-## Symbols (feature: debugger)
+## Symbols (no feature flag)
+
+Kept in the bridge like the address map: no engine call, any build,
+any mode.
 
 - **debug_symbols_load** - load function/global names by pasting raw
   output from a Ghidra MCP server's `list_functions`/`list_globals`/
@@ -317,7 +338,7 @@ via `dosbox.mem_read_byte`/`dosbox.wait_frames`/`dosbox.output`, see
   a base directory the operator whitelisted (`mount_allowed_bases` in
   the bridge config) and be free of symlink components. A path
   outside the bases always gets `outside_whitelist`, also when it
-  reaches a base through a symlinked alias; a resolved path over 511
+  reaches a base through a symlinked alias; a resolved path over 431
   bytes gets `path_too_long`.
   `{"drive": "D", "path": "/home/user/dosgames/doom", "readonly": false}`
 - **mount_lock** - freeze the mount configuration; one-way for the
@@ -337,9 +358,10 @@ via `dosbox.mem_read_byte`/`dosbox.wait_frames`/`dosbox.output`, see
 - **wait_for** (read-only) - block until a condition is true or
   timeout_ms elapses - one call instead of a poll loop. Conditions:
   `text` (screen substring match), `screen_change` (hash differs from
-  a prior screen_text or screen_info hash; an HTTP ETag is not one),
-  `frames`
-  (count from now), `replay_done`, `memory` (addr/width/value/op),
+  a prior screen_text or screen_info hash, 16 hex digits with or
+  without screen_text's `0x`; an HTTP ETag is not one), `frames`
+  (count from now, 1-100000), `replay_done`, `memory`
+  (addr/width/value/op),
   `stopped` (debugger builds only), `script_done`, `program` (name
   match, or waits for it to change if pattern is omitted). With a
   scoped engine token a wait also needs the scope of what it watches

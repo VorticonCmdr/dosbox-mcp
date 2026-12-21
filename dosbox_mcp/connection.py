@@ -3,6 +3,8 @@
 #
 
 import logging
+import math
+import re
 import threading
 
 import httpx
@@ -16,6 +18,16 @@ log = logging.getLogger(__name__)
 
 HELLO_PATH = "/api/v1/hello"
 INFO_PATH = "/api/v1/dosbox/info"
+
+# bridge_status's note for an attach that only had the hello route.
+SCOPE_LIMITED_NOTE = (
+    "The engine's token lacks the read scope (webserver_token_scopes), "
+    "so the attach used the public hello route: features, capabilities "
+    "and instance_id are unknown. Tools are not checked against "
+    "features; the engine answers 403 insufficient_scope or 501 for "
+    "what it does not grant or was not built with, and an engine "
+    "restart cannot be told from a stale token."
+)
 
 
 class Connection:
@@ -44,6 +56,12 @@ class Connection:
         # from the token now belonging to a different process - see
         # EngineRestarted.
         self._instance_id: str | None = None
+        # False after an attach that could only read GET /api/v1/hello
+        # (the token lacks the read scope, see _probe): the engine's
+        # features and capabilities are unknown then, and guard() lets
+        # the engine answer instead of refusing on an empty features
+        # block.
+        self._features_known = True
         # 3.7 (anyio.to_thread.run_sync) means concurrent tool calls
         # genuinely run in parallel OS threads now, not just nominally
         # concurrent asyncio tasks serialized by a blocking call. Two
@@ -81,6 +99,13 @@ class Connection:
         return self._capabilities
 
     @property
+    def features_known(self) -> bool:
+        """False when the attach had to settle for the hello route: the
+        token is valid but may not read dosbox/info. Feature gating is
+        left to the engine then."""
+        return self._features_known
+
+    @property
     def engine_info(self) -> dict:
         return self._engine_info
 
@@ -95,7 +120,7 @@ class Connection:
         never the token value (design rule: tokens stay out of
         transcripts)."""
         token = self._config.token or read_token(self._config.token_file)
-        return {
+        payload = {
             "connected": self.connected,
             "base_url": self.base_url,
             "engine_name": self._engine_info.get("name"),
@@ -106,6 +131,10 @@ class Connection:
             "capabilities": dict(self._capabilities),
             "token": "present" if token else "absent",
         }
+        if self.connected and not self._features_known:
+            payload["features_known"] = False
+            payload["note"] = SCOPE_LIMITED_NOTE
+        return payload
 
     def probe_hello(self) -> tuple[bool, dict | None]:
         """Unauthenticated hello probe: (something listens, hello payload
@@ -153,18 +182,45 @@ class Connection:
         host = httpx.URL(self._config.base_url).host
         return host in ("127.0.0.1", "localhost", "::1")
 
+    @staticmethod
+    def _hello_info(client) -> dict | None:
+        """The public hello payload as a stand-in for dosbox/info, or
+        None when this engine does not serve one that carries a
+        protocol version."""
+        try:
+            hello = client.get(HELLO_PATH)
+        except (DosboxError, httpx.HTTPError, ValueError):
+            return None
+        if not isinstance(hello, dict) or "mcp_protocol" not in hello:
+            return None
+        return {key: hello[key] for key in ("name", "version", "mcp_protocol")
+                if key in hello}
+
     def _probe(self, token: str | None):
         """Authenticate against /info with exactly `token` and negotiate
         the protocol. Returns (client, info, effective) without touching
         any connection state; the caller installs it. On failure the
         probe client is closed (it used to leak) and the error is
         re-raised: DosboxError for an HTTP refusal (so the caller can
-        decide what a 401 means), NotConnected for everything else."""
+        decide what a 401 means), NotConnected for everything else.
+
+        A 403 insufficient_scope on /info is not a refusal of the
+        token: the engine checks the token first (401) and its scopes
+        second, so that answer proves the token is good and only lacks
+        the read scope. The protocol version is then taken from the
+        public hello route and the attach goes ahead without features
+        (info has no "features" key; see features_known)."""
         client = DosboxClient(self._config.base_url, token,
                               transport=self._transport)
         try:
             try:
                 info = client.get(INFO_PATH)
+            except DosboxError as e:
+                if e.status != 403 or e.code != "insufficient_scope":
+                    raise
+                info = self._hello_info(client)
+                if info is None:
+                    raise
             except ValueError as e:
                 # A 200 labelled application/json whose body does not
                 # parse (JSONDecodeError is a ValueError). Caught here,
@@ -212,6 +268,7 @@ class Connection:
         self._client = client
         self._engine_info = info
         self._features = info.get("features", {})
+        self._features_known = "features" in info
         self._capabilities = info.get("capabilities", {})
         self._effective = effective
         self._instance_id = info.get("instance_id")
@@ -243,10 +300,19 @@ class Connection:
                 # normal token lookup.
                 self._config.token = None
                 return self._try_connect()
-            raise NotConnected(
-                f"attach to {self._config.base_url} failed: {e.message}"
-            ) from e
+            raise self._attach_refused(e) from e
         self._install(client, info, effective)
+
+    def _attach_refused(self, e: DosboxError) -> "NotConnected":
+        """NotConnected for an HTTP refusal of the attach probe, keeping
+        the engine's code and status: a 403 forbidden_host or
+        insufficient_scope has its own remedy, which the generic
+        not-connected hint would hide."""
+        return NotConnected(
+            f"attach to {self._config.base_url} failed: {e.message}",
+            code=e.code if e.code != "unknown" else None,
+            status=e.status, route=e.route, retryable=e.retryable,
+        )
 
     def attach_exact(self, token: str) -> dict:
         """bridge_start's spawn-identity check: drop any current
@@ -277,9 +343,7 @@ class Connection:
                             "process bridge_start launched (another "
                             "instance may hold the port)"
                         ) from None
-                    raise NotConnected(
-                        f"attach to {self._config.base_url} failed: {e.message}"
-                    ) from e
+                    raise self._attach_refused(e) from e
                 self._install(client, info, effective)
                 self._config.token = token
                 return info
@@ -314,6 +378,7 @@ class Connection:
         old = self._client
         self._client = None
         self._features = {}
+        self._features_known = True
         self._capabilities = {}
         self._engine_info = {}
         self._effective = None
@@ -456,7 +521,19 @@ class Connection:
 
 
 class NotConnected(Exception):
-    pass
+    """No usable connection. `code`, `status`, `route` and `retryable`
+    are set when an engine answer caused it (a 403 on the attach probe,
+    say), so the error result can name the engine's own error_code
+    instead of the generic not_connected."""
+
+    def __init__(self, message: str, *, code: str | None = None,
+                 status: int | None = None, route: str | None = None,
+                 retryable: bool = False):
+        super().__init__(message)
+        self.code = code
+        self.status = status
+        self.route = route
+        self.retryable = retryable
 
 
 class CallTimedOut(Exception):
@@ -501,10 +578,6 @@ _CODE_HINTS = {
         "The token may be stale; bridge_connect will re-attach with a fresh one.",
     "not_connected":
         "Call bridge_status to check reachability, or bridge_start to spawn an instance.",
-    "page_not_present":
-        "The guest has paging on and has not mapped that range; nothing "
-        "was read or written. Use an address the guest has mapped, or "
-        "try again once it has touched the page.",
     "shutting_down":
         "The emulator is exiting. Check bridge_status, then bridge_start "
         "for a new instance.",
@@ -575,17 +648,60 @@ _CODE_HINTS = {
         "The engine's webserver_token_scopes setting does not grant "
         "this call. wait_for also needs the scope of what it waits on "
         "(media for text/screen_change, input for replay_done, debug "
-        "for stopped, script for script_done), and batch_execute needs "
-        "read for any op that returns data. Only the operator can "
-        "change the setting.",
+        "for stopped, script for script_done), batch_execute needs "
+        "read for any op that returns data, and mem_write with "
+        "'expected' needs read. Only the operator can change the "
+        "setting.",
 }
 
+# page_not_present comes from two kinds of route. Where the caller
+# names an address, another address is the way out. The rest (allocator,
+# DOS memory map, drive and register routes) take no address: the engine
+# could not reach guest structures of its own, and only the guest
+# getting back to a state that maps them helps.
+_PAGE_NOT_PRESENT_ADDRESSED = (
+    "The guest has paging on and has not mapped that range; nothing "
+    "was read or written. Use an address the guest has mapped, or try "
+    "again once it has touched the page."
+)
+_PAGE_NOT_PRESENT_INTERNAL = (
+    "The guest has paging on and has not mapped memory this call "
+    "needs (DOS's own tables in low memory, or the descriptor table "
+    "for a segment register); nothing was changed. There is no "
+    "address to correct: try again once the guest is back in code "
+    "that maps it, e.g. after wait_for or debug_run_to."
+)
+_PAGE_NOT_PRESENT_GENERIC = (
+    "The guest has paging on and has not mapped memory this call "
+    "needs; nothing was read or written. If the call names an address, "
+    "use one the guest has mapped; otherwise try again once the guest "
+    "is back in code that maps its low memory."
+)
+_ADDRESSED_ROUTE = re.compile(
+    r"/api/v1/(memory/(\d|[a-z]{2}/\d|search|scan|snapshot|diff|freeze)"
+    r"|debug/disassemble/|batch$)")
+_INTERNAL_ROUTE = re.compile(
+    r"/api/v1/(memory/(allocate|free|allocations)|dos/|drive/|cpu/)")
 
-def _hint_for(code: str | None, retryable: bool) -> str | None:
+
+def _page_not_present_hint(route: str | None) -> str:
+    if route:
+        if _INTERNAL_ROUTE.search(route):
+            return _PAGE_NOT_PRESENT_INTERNAL
+        if _ADDRESSED_ROUTE.search(route):
+            return _PAGE_NOT_PRESENT_ADDRESSED
+    return _PAGE_NOT_PRESENT_GENERIC
+
+
+
+def _hint_for(code: str | None, retryable: bool,
+              route: str | None = None) -> str | None:
     """A short, actionable suggestion for the agent - only for cases
     where the message text alone does not already make the remedy
     obvious (a retryable engine message like bridge_timeout's already
     says "the emulator may be paused" itself)."""
+    if code == "page_not_present":
+        return _page_not_present_hint(route)
     hint = _CODE_HINTS.get(code)
     if hint:
         return hint
@@ -594,10 +710,46 @@ def _hint_for(code: str | None, retryable: bool) -> str | None:
     return None
 
 
+_ERROR_CODE_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+
+
+def _clean_code(code) -> str:
+    """error_code as it goes into the result. An engine's code is
+    response data: anything that is not a plain identifier would break
+    the one-line trailer, so it is reported as "unknown" instead."""
+    if isinstance(code, str) and _ERROR_CODE_RE.fullmatch(code):
+        return code
+    return "unknown"
+
+
+def _retry_after_seconds(retry_after) -> float | int | None:
+    """Retry-After as a number of seconds, or None when the header was
+    absent or is not a plain non-negative number (the HTTP-date form is
+    not used by the engine)."""
+    if retry_after is None:
+        return None
+    try:
+        seconds = float(str(retry_after).strip())
+    except ValueError:
+        return None
+    if not math.isfinite(seconds) or seconds < 0:
+        return None
+    return int(seconds) if seconds.is_integer() else seconds
+
+
+def _end_sentence(text: str) -> str:
+    # Engine messages come with and without a full stop.
+    if text and text[-1] not in ".!?":
+        return text + "."
+    return text
+
+
 def to_error_result(message: str, *, tool: str | None = None,
                     route: str | None = None, code: str | None = None,
                     retryable: bool = False,
-                    retry_after: str | None = None) -> types.CallToolResult:
+                    retry_after: str | None = None,
+                    status: int | None = None,
+                    hint_code: str | None = None) -> types.CallToolResult:
     """Build a CallToolResult(isError=True). This is the only way to get
     isError set at all: the MCP SDK's call_tool wrapper hardcodes
     isError=False for any handler return value that is not already a
@@ -607,29 +759,61 @@ def to_error_result(message: str, *, tool: str | None = None,
     own BaseModel.__iter__ makes one look like an iterable of
     (field_name, value) tuples instead, which the wrapper then tries to
     rebuild into content blocks and fails with a wall of validation
-    errors instead of the clean message built here."""
+    errors instead of the clean message built here.
+
+    The result has one shape for every failure (README, "Errors"):
+
+    - content: a single text block. First the readable part,
+      "[tool ROUTE] message hint"; then, on a line of its own, the
+      trailer "[error_code=<code> http_status=<n> retryable=<bool>]",
+      with " retry_after_s=<n>" when the engine sent Retry-After.
+      http_status is the engine's HTTP status and is left out when the
+      bridge refused the call itself.
+    - structuredContent: the same facts as an object - error_code,
+      http_status (null for a bridge-side refusal), retryable, message,
+      and tool, route, hint, retry_after_s when there is one.
+
+    `status` is the engine's HTTP status. `hint_code` names the code
+    whose hint to give when that is not `code` itself."""
     bits = [b for b in (tool, route) if b]
     prefix = f"[{' '.join(bits)}] " if bits else ""
     text = f"{prefix}{message}"
+    retry_after_s = _retry_after_seconds(retry_after)
+    hint_key = hint_code or code
     if retry_after:
         # More specific than the generic retryable hint below, so it
         # replaces rather than joins it: "may be transient" is a much
         # weaker signal than an exact wait time from the server itself.
-        text = f"{text} Retry after {retry_after}s."
         # The wait time says when, a hint for the code says what else
         # has to happen first.
-        hint = _CODE_HINTS.get(code)
-        if hint:
-            text = f"{text} {hint}"
+        text = f"{_end_sentence(text)} Retry after {retry_after}s."
+        hint = _hint_for(hint_key, False, route)
     else:
-        hint = _hint_for(code, retryable)
-        if hint:
-            # Engine messages come with and without a full stop.
-            if text and text[-1] not in ".!?":
-                text += "."
-            text = f"{text} {hint}"
+        hint = _hint_for(hint_key, retryable, route)
+    if hint:
+        text = f"{_end_sentence(text)} {hint}"
+
+    clean_code = _clean_code(code)
+    structured = {
+        "error_code": clean_code,
+        "http_status": status,
+        "retryable": bool(retryable),
+        "message": message,
+    }
+    trailer = [f"error_code={clean_code}"]
+    if status is not None:
+        trailer.append(f"http_status={status}")
+    trailer.append(f"retryable={'true' if retryable else 'false'}")
+    if retry_after_s is not None:
+        structured["retry_after_s"] = retry_after_s
+        trailer.append(f"retry_after_s={retry_after_s}")
+    for key, value in (("tool", tool), ("route", route), ("hint", hint)):
+        if value:
+            structured[key] = value
+    text = f"{text}\n[{' '.join(trailer)}]"
     return types.CallToolResult(
         content=[types.TextContent(type="text", text=text)],
+        structuredContent=structured,
         isError=True,
     )
 
@@ -643,11 +827,25 @@ CALL_ERRORS = (NotConnected, CallTimedOut, BadRequest, EngineRestarted,
                DosboxError)
 
 
+_ATTACH_HINT_CODES = frozenset({
+    "forbidden_host", "forbidden_origin", "forbidden_fetch_site",
+    "insufficient_scope", "shutting_down",
+})
+
+
 def call_error_result(e: Exception, *, tool: str | None = None
                       ) -> types.CallToolResult:
     """The error result for one of CALL_ERRORS."""
     if isinstance(e, NotConnected):
-        return to_error_result(str(e), tool=tool, code="not_connected")
+        # An engine refusal of the attach keeps the engine's code. Its
+        # own hint is given only where it fits an attach; for the rest
+        # (a 401 above all, whose hint says to reconnect) the
+        # not_connected one is the useful advice.
+        code = e.code or "not_connected"
+        return to_error_result(
+            str(e), tool=tool, route=e.route, code=code,
+            status=e.status, retryable=e.retryable,
+            hint_code=code if code in _ATTACH_HINT_CODES else "not_connected")
     if isinstance(e, CallTimedOut):
         return to_error_result(str(e), tool=tool, code="timeout")
     if isinstance(e, BadRequest):
@@ -662,7 +860,7 @@ def call_error_result(e: Exception, *, tool: str | None = None
     if isinstance(e, DosboxError):
         return to_error_result(e.message, tool=tool, route=e.route,
                                code=e.code, retryable=e.retryable,
-                               retry_after=e.retry_after)
+                               retry_after=e.retry_after, status=e.status)
     raise TypeError(f"not a call error: {e!r}") from e
 
 
@@ -673,7 +871,10 @@ def guard(connection: Connection, handler, feature=None, tool_name=None):
     def guarded(args):
         try:
             connection.ensure_connected()
-            if feature:
+            # features_known is False after an attach through the
+            # hello route (token without the read scope): there is
+            # nothing to gate on, so the engine decides.
+            if feature and connection.features_known:
                 cap = connection.capabilities.get(feature)
                 if cap is not None:
                     # 1.2+ engine: the capability's own state is

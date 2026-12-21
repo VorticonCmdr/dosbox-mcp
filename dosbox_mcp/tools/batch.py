@@ -4,7 +4,9 @@
 
 import json
 
+from ..connection import to_error_result
 from .cpu import REGISTERS
+from .memory import _resolve_segment
 
 # Mirrors the engine's own batch.h constants (src/webserver/private/
 # batch.h) - duplicated here for the same reason as every other
@@ -23,7 +25,8 @@ _SEGMENT_PROP = {
     "description": (
         "Register name (cs/ds/es/fs/gs/ss, case-insensitive, resolved "
         "live at execution time) or a fixed paragraph value "
-        "0x0000..0xFFFF. Omit for a plain linear offset."
+        "0x0000..0xFFFF, as an integer or a numeric string like "
+        "\"0x40\". Omit for a plain linear offset."
     ),
 }
 _OFFSET_PROP = {
@@ -296,10 +299,32 @@ def register(server, client, add_tool, feature=None):
     )
 
 
+def _normalize_segments(ops):
+    """The batch route takes a register name or a JSON integer for
+    'segment'. mem_read and mem_write also take a numeric string
+    ("0x40"), so the same spelling is accepted here and sent on as the
+    integer it means. Raises ValueError naming the op."""
+    normalized = []
+    for index, op in enumerate(ops):
+        if isinstance(op, dict) and "segment" in op:
+            try:
+                segment = _resolve_segment(op["segment"])
+            except ValueError as e:
+                raise ValueError(f"ops[{index}]: {e}") from None
+            op = {**op, "segment": int(segment) if segment.isdigit() else segment}
+        normalized.append(op)
+    return normalized
+
+
 def _batch_execute(client, args):
     import mcp.types as types
 
-    body = {"ops": args["ops"]}
+    try:
+        ops = _normalize_segments(args["ops"])
+    except ValueError as e:
+        return to_error_result(str(e), tool="batch_execute",
+                               code="invalid_argument")
+    body = {"ops": ops}
     if "on_error" in args:
         body["on_error"] = args["on_error"]
 

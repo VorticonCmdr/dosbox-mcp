@@ -102,3 +102,89 @@ class TestLiveEngine:
         assert manager.running is False
         with pytest.raises(ProcessLookupError):
             os.kill(pid, 0)
+
+
+def _call_tool(conn, name, arguments):
+    """One tool call through the real server dispatch, as a client
+    makes it. Returns the CallToolResult."""
+    import asyncio
+
+    import mcp.types as types
+
+    from dosbox_mcp.server import build_server
+
+    server = build_server(conn, mode="full")
+    handler = server.request_handlers[types.CallToolRequest]
+    request = types.CallToolRequest(
+        method="tools/call",
+        params=types.CallToolRequestParams(name=name, arguments=arguments))
+    return asyncio.run(handler(request)).root
+
+
+class TestLiveToolContracts:
+    """What the tool descriptions promise, against whatever engine
+    DOSBOX_BIN is: each test accepts the answers of engines on either
+    side of a protocol change it covers."""
+
+    def test_an_engine_refusal_carries_its_code_and_status(self, live, tmp_path):
+        conn, _manager = live
+        result = _call_tool(conn, "drive_mount",
+                            {"drive": "D", "path": str(tmp_path)})
+        assert result.isError
+        structured = result.structuredContent
+        assert structured["http_status"] in (400, 403)
+        assert structured["error_code"] not in ("unknown", "not_connected")
+        assert structured["route"] == "POST /api/v1/drive/mount"
+        trailer = result.content[0].text.splitlines()[-1]
+        assert trailer == (
+            f"[error_code={structured['error_code']} "
+            f"http_status={structured['http_status']} retryable=false]")
+
+    def test_mcb_type_is_a_letter(self, live):
+        import json
+
+        conn, _manager = live
+        result = _call_tool(conn, "dos_memory_map", {})
+        assert not result.isError, result.content[0].text
+        blocks = json.loads(result.content[0].text)["blocks"]
+        assert blocks
+        assert {block["type"] for block in blocks} <= {"M", "Z"}
+
+    def test_screen_text_hash_is_accepted_by_wait_for(self, live):
+        import json
+        import time
+
+        conn, _manager = live
+        printed = None
+        deadline = time.monotonic() + 20.0
+        while time.monotonic() < deadline:
+            header = _call_tool(conn, "screen_text", {}) \
+                .content[0].text.splitlines()[0]
+            if "hash " in header:
+                printed = header.split("hash ", 1)[1].split()[0]
+                break
+            time.sleep(0.2)
+        assert printed is not None, "the guest never reached a text mode"
+        assert printed.startswith("0x")
+        result = _call_tool(conn, "wait_for", {
+            "for": "screen_change", "baseline_hash": printed,
+            "timeout_ms": 200})
+        assert not result.isError, result.content[0].text
+        assert json.loads(result.content[0].text)["reason"] in (
+            "matched", "timeout")
+
+    def test_a_32_bit_offset_is_not_a_schema_error(self, live):
+        conn, _manager = live
+        result = _call_tool(conn, "debug_disassemble", {
+            "segment": 0, "offset": 0x00010000, "count": 1})
+        text = result.content[0].text
+        assert "Input validation error" not in text
+        if result.isError:
+            # Out of emulated memory or unmapped is the engine's call.
+            assert result.structuredContent["http_status"] in (400, 409)
+
+    def test_the_no_key_placeholder_is_refused(self, live):
+        conn, _manager = live
+        result = _call_tool(conn, "input_key", {"key": "KBD_NONE"})
+        assert result.isError
+        assert result.structuredContent["error_code"] == "invalid_argument"

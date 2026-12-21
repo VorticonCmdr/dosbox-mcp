@@ -5,6 +5,12 @@
 import json
 
 from dosbox_mcp.tools import symbols
+from dosbox_mcp.tools import symbols as symbols_module
+from dosbox_mcp.tools.symbols import (
+    MaxJsonDepth,
+    _json_nesting_exceeds,
+    _parse_json_entries,
+)
 
 
 def _fresh_state():
@@ -110,16 +116,43 @@ class TestParseJson:
         assert "skipped_lines" in result
 
     def test_pathologically_deep_json_nesting_degrades_instead_of_raising(self):
-        # CPython's json decoder recurses per nesting level - malformed
-        # or truncated JSON with many unbalanced brackets (a garbled
-        # paste, not necessarily a deliberate attack) raises
-        # RecursionError, not json.JSONDecodeError. This must still
-        # degrade to a graceful "nothing usable here" rather than an
-        # uncaught exception escaping the tool call.
+        # What json.loads does with 2000 nested brackets depends on the
+        # interpreter: RecursionError up to Python 3.13, a parsed list
+        # on 3.14. The parser bounds the depth itself, so the outcome is
+        # the same everywhere: not JSON, handled as text lines.
         state = _fresh_state()
         result = _load(state, "[" * 2000 + "]" * 2000)
         assert result["loaded"] == 0
+        assert result["skipped_lines"] == 1
+
+    def test_nesting_just_past_the_limit_is_not_json(self):
+        state = _fresh_state()
+        entry = '{"name": "main", "address": "0100:0010"}'
+        depth = MaxJsonDepth
+        text = "[" * depth + entry + "]" * depth
+        result = _load(state, text)
+        assert result["loaded"] == 0
         assert "skipped_lines" in result
+
+    def test_nesting_check_never_calls_the_decoder(self, monkeypatch):
+        def boom(text):
+            raise AssertionError("json.loads reached with deep nesting")
+        monkeypatch.setattr(symbols_module.json, "loads", boom)
+        assert _parse_json_entries("{" * 100000) is None
+
+    def test_brackets_inside_strings_do_not_count_as_nesting(self):
+        state = _fresh_state()
+        name = "[" * 200 + "\\\"{{{"
+        text = json.dumps({"functions": [
+            {"name": name, "address": "0100:0010"}]})
+        result = _load(state, text)
+        assert result["loaded"] == 1
+        assert "skipped_lines" not in result
+
+    def test_nesting_helper_counts_only_open_levels(self):
+        assert not _json_nesting_exceeds("[[]] " * 1000, 2)
+        assert _json_nesting_exceeds("[[[", 2)
+        assert not _json_nesting_exceeds("]]]]", 2)
 
 
 class TestAccumulation:

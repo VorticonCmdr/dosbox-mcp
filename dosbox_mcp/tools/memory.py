@@ -144,7 +144,14 @@ def register(server, client, add_tool, feature=None):
             "true, addr: <int>, actual_data: <base64>} (not an error) "
             "with the real current bytes, so a caller can re-read and "
             "retry instead of guessing or blindly clobbering. Omit "
-            "'expected' for an unconditional write. A range the guest's "
+            "'expected' for an unconditional write. When the engine "
+            "restricts its token (webserver_token_scopes), a write "
+            "with 'expected' needs the read scope on top of write, "
+            "since a conflict hands back the bytes found, and so does "
+            "a write through a segment register name, since the "
+            "address in the answer gives away the register (403 "
+            "insufficient_scope without it). A write over an armed "
+            "execute breakpoint leaves the breakpoint armed. A range the guest's "
             "page tables do not map is refused whole (409, error_code "
             "page_not_present) - nothing is written."
         ),
@@ -558,6 +565,9 @@ def register_search(server, client, add_tool, feature=None, annotate=None):
             "segment (debug_symbols_load) - omitted otherwise. A block "
             "with pspSegment 8 belongs to the system; that includes "
             "every conventional/UMA block mem_alloc handed out. "
+            "'type' is the block's MCB signature as a letter, 'M' or "
+            "'Z' for the last block of a chain, whichever way the "
+            "engine sent it. "
             "'free_bytes'/'largest_free_bytes' summarize the free blocks "
             "so a caller doesn't have to walk 'blocks' just to answer "
             "'is there room'. 'truncated' is true if the walk was cut "
@@ -889,8 +899,11 @@ def _mem_free(client, args):
     body = {"addr": args["addr"]}
     result = client.post("/api/v1/memory/free", json=body)
     # Protocol 1.16 engines answer {"status": "ok", "addr": n}; older
-    # ones send an empty 200, which the client hands back as bytes.
-    out = result if isinstance(result, dict) else {"status": "ok"}
+    # ones send an empty 200, which the client hands back as bytes. A
+    # 200 means the block at the requested address was freed, so the
+    # result names it either way.
+    out = dict(result) if isinstance(result, dict) else {"status": "ok"}
+    out.setdefault("addr", args["addr"])
     return [types.TextContent(type="text", text=json.dumps(out))]
 
 
@@ -945,10 +958,19 @@ def _mem_scan(client, args):
     return [types.TextContent(type="text", text=json.dumps(result))]
 
 
+_MCB_TYPE_LETTERS = {0x4D: "M", 0x5A: "Z"}
+
+
 def _dos_memory_map(client, args, annotate=None):
     import mcp.types as types
     result = client.get("/api/v1/dos/internals")
     mem_map = result.get("memoryMap", [])
+    for block in mem_map:
+        # The MCB signature byte: engines sent the number (77, 90)
+        # before they sent the letter. Reported as the letter always.
+        letter = _MCB_TYPE_LETTERS.get(block.get("type"))
+        if letter is not None:
+            block["type"] = letter
     if annotate:
         for block in mem_map:
             # block["segment"] is the MCB header paragraph, not a

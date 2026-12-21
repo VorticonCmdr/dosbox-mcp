@@ -17,7 +17,9 @@ from dosbox_mcp.connection import (
     Connection,
     EngineRestarted,
     NotConnected,
+    call_error_result,
     guard,
+    to_error_result,
 )
 
 
@@ -482,9 +484,11 @@ class TestRestartDetection:
         result = guarded({})
         assert result.isError
         text = result.content[0].text
-        assert "engine_restarted" not in text  # code, not echoed in text
-        assert "restarted" in text
-        assert "dosbox_status" in text
+        readable, trailer = text.rsplit("\n", 1)
+        assert "engine_restarted" not in readable  # the code is the trailer's
+        assert "restarted" in readable
+        assert "dosbox_status" in readable
+        assert trailer == "[error_code=engine_restarted retryable=false]"
 
     def test_same_instance_id_across_reattach_still_replays_normally(self):
         # No restart: same process, same instance_id both times - the
@@ -1068,7 +1072,9 @@ class TestDosboxErrorThroughGuard:
             raise DosboxError(400, "some_future_code", "engine message")
 
         result = guard(conn, handler)({})
-        assert result.content[0].text == "engine message"
+        assert result.content[0].text == (
+            "engine message\n"
+            "[error_code=some_future_code http_status=400 retryable=false]")
 
     def test_a_retryable_code_with_its_own_hint_gets_that_hint(self):
         conn = _make_conn(token=TOKEN, features={})
@@ -1210,3 +1216,391 @@ class TestNotAnEngine:
         conn = self._conn(self.CASES["html"])
         with pytest.raises(NotConnected, match="non-JSON content"):
             conn.ensure_connected()
+
+
+class TestErrorResultShape:
+    """Every failure carries the engine's error_code, HTTP status and
+    retryable flag in one documented shape: a trailer line in the text
+    and the same facts in structuredContent."""
+
+    @staticmethod
+    def _result(error):
+        conn = _make_conn(token=TOKEN, features={})
+
+        def handler(args):
+            raise error
+
+        return guard(conn, handler, tool_name="drive_mount")({})
+
+    @pytest.mark.parametrize("status, code", [
+        (400, "outside_whitelist"),
+        (400, "not_a_directory"),
+        (404, "not_found"),
+        (400, "unsupported_image_type"),
+    ])
+    def test_same_message_different_codes_stay_apart(self, status, code):
+        result = self._result(DosboxError(
+            status, code, "Blocked by mount policy",
+            route="POST /api/v1/drive/mount"))
+        assert result.isError
+        assert len(result.content) == 1
+        text = result.content[0].text
+        assert text.startswith(
+            "[drive_mount POST /api/v1/drive/mount] Blocked by mount policy")
+        assert text.splitlines()[-1] == (
+            f"[error_code={code} http_status={status} retryable=false]")
+        structured = result.structuredContent
+        assert structured["error_code"] == code
+        assert structured["http_status"] == status
+        assert structured["retryable"] is False
+        assert structured["message"] == "Blocked by mount policy"
+        assert structured["tool"] == "drive_mount"
+        assert structured["route"] == "POST /api/v1/drive/mount"
+
+    def test_retryable_and_retry_after_are_carried(self):
+        result = self._result(DosboxError(
+            429, "too_many_waiters", "Too many waits", retryable=True,
+            retry_after="2"))
+        assert result.content[0].text.splitlines()[-1] == (
+            "[error_code=too_many_waiters http_status=429 retryable=true "
+            "retry_after_s=2]")
+        assert result.structuredContent["retryable"] is True
+        assert result.structuredContent["retry_after_s"] == 2
+        assert "Four waits" in result.structuredContent["hint"]
+
+    def test_a_bridge_side_refusal_has_no_http_status(self):
+        result = to_error_result("offset must be an integer",
+                                 tool="mem_read", code="invalid_argument")
+        assert result.content[0].text == (
+            "[mem_read] offset must be an integer\n"
+            "[error_code=invalid_argument retryable=false]")
+        assert result.structuredContent == {
+            "error_code": "invalid_argument", "http_status": None,
+            "retryable": False, "message": "offset must be an integer",
+            "tool": "mem_read",
+        }
+
+    def test_an_engine_without_error_codes_reports_unknown(self):
+        result = self._result(DosboxError(500, "unknown", "boom"))
+        assert result.structuredContent["error_code"] == "unknown"
+        assert result.structuredContent["http_status"] == 500
+
+    @pytest.mark.parametrize("code", [
+        "two words", "x]\n[error_code=ok", "a" * 65, "", None, 7,
+        "tab\tcode", "ok\n",
+    ])
+    def test_a_code_that_is_not_an_identifier_cannot_forge_the_trailer(self, code):
+        result = self._result(DosboxError(400, code, "engine message"))
+        lines = result.content[0].text.splitlines()
+        assert lines[-1] == "[error_code=unknown http_status=400 retryable=false]"
+        assert sum(line.startswith("[error_code=") for line in lines) == 1
+        assert result.structuredContent["error_code"] == "unknown"
+
+    @pytest.mark.parametrize("header", ["soon", "-1", "nan", "inf", "", "1 2"])
+    def test_a_retry_after_that_is_not_seconds_is_left_out_of_the_fields(self, header):
+        result = self._result(DosboxError(429, "unknown", "busy",
+                                          retry_after=header))
+        assert "retry_after_s" not in result.structuredContent
+        assert "retry_after_s" not in result.content[0].text
+
+    def test_a_fractional_retry_after_is_kept(self):
+        result = self._result(DosboxError(429, "unknown", "busy",
+                                          retry_after="0.5"))
+        assert result.structuredContent["retry_after_s"] == 0.5
+
+    def test_retry_after_is_joined_with_a_full_stop(self):
+        result = self._result(DosboxError(429, "unknown", "too many requests",
+                                          retry_after="2"))
+        assert result.content[0].text.splitlines()[0] == (
+            "[drive_mount] too many requests. Retry after 2s.")
+
+    def test_retry_after_does_not_double_an_existing_full_stop(self):
+        result = self._result(DosboxError(429, "unknown", "Slow down.",
+                                          retry_after="2"))
+        assert "Slow down. Retry after 2s." in result.content[0].text
+        assert ".." not in result.content[0].text
+
+    def test_call_timed_out_and_bad_request_carry_their_codes(self):
+        assert self._result(CallTimedOut("slow")) \
+            .structuredContent["error_code"] == "timeout"
+        assert self._result(BadRequest("bad header")) \
+            .structuredContent["error_code"] == "bad_request"
+
+    def test_the_result_survives_the_mcp_server_wrapper(self):
+        # structuredContent must reach the client through the SDK's
+        # call_tool passthrough, isError intact.
+        import asyncio
+
+        from dosbox_mcp.server import build_server
+
+        def handler(request):
+            if request.url.path == "/api/v1/dosbox/info":
+                return httpx.Response(200, json={
+                    "version": "x", "mcp_protocol": "1.16",
+                    "features": {"drive": True}})
+            return httpx.Response(400, json={
+                "error": "Blocked by mount policy",
+                "error_code": "outside_whitelist", "retryable": False})
+
+        config = Config(base_url="http://127.0.0.1:8386", token=TOKEN)
+        conn = Connection(config, transport=httpx.MockTransport(handler))
+        server = build_server(conn, mode="full")
+        call = server.request_handlers[types.CallToolRequest]
+        request = types.CallToolRequest(
+            method="tools/call",
+            params=types.CallToolRequestParams(
+                name="drive_mount",
+                arguments={"drive": "D", "path": "/nowhere"}))
+        result = asyncio.run(call(request)).root
+        assert result.isError
+        assert result.structuredContent["error_code"] == "outside_whitelist"
+        assert result.structuredContent["http_status"] == 400
+        assert "error_code=outside_whitelist http_status=400" in \
+            result.content[0].text
+        assert "mount_status" in result.content[0].text
+
+
+class TestPageNotPresentHint:
+    """page_not_present comes from routes that take an address and from
+    routes that do not; the hint must not tell the caller to change an
+    address the call never had."""
+
+    @staticmethod
+    def _text(route):
+        return to_error_result("page not present", route=route,
+                               code="page_not_present",
+                               status=409).content[0].text
+
+    @pytest.mark.parametrize("route", [
+        "GET /api/v1/memory/4660/16",
+        "GET /api/v1/memory/ds/4660/16",
+        "PUT /api/v1/memory/4660",
+        "POST /api/v1/memory/search",
+        "POST /api/v1/memory/scan",
+        "POST /api/v1/memory/snapshot",
+        "POST /api/v1/memory/diff",
+        "GET /api/v1/debug/disassemble/4660/0/8",
+        "POST /api/v1/batch",
+    ])
+    def test_addressed_routes_suggest_another_address(self, route):
+        assert "Use an address the guest has mapped" in self._text(route)
+
+    @pytest.mark.parametrize("route", [
+        "POST /api/v1/memory/allocate",
+        "POST /api/v1/memory/free",
+        "GET /api/v1/memory/allocations",
+        "GET /api/v1/dos/internals",
+        "POST /api/v1/drive/mount",
+        "POST /api/v1/drive/swap",
+        "PUT /api/v1/cpu/register",
+    ])
+    def test_routes_without_an_address_do_not(self, route):
+        text = self._text(route)
+        assert "Use an address" not in text
+        assert "no address to correct" in text
+        assert "nothing was changed" in text
+
+    @pytest.mark.parametrize("route", [None, "GET /api/v1/some/new/route"])
+    def test_an_unknown_route_gets_the_generic_wording(self, route):
+        text = self._text(route)
+        assert "has not mapped" in text
+        assert "If the call names an address" in text
+
+
+def _scoped_engine(granted, hello=True, info_code="insufficient_scope",
+                   seen=None):
+    """An engine whose token is restricted to `granted` scopes: the
+    token is checked first (401), the route's scope second (403)."""
+    scope_of = {"/api/v1/dosbox/info": "read", "/api/v1/status": "read",
+                "/api/v1/input/type": "input"}
+
+    def handler(request):
+        path = request.url.path
+        if seen is not None:
+            seen.append(path)
+        if path == "/api/v1/hello":
+            if not hello:
+                return httpx.Response(404, json={"error": "not found"})
+            return httpx.Response(200, json={
+                "name": "dosbox-automation", "version": "0.84-vc1",
+                "mcp_protocol": "1.16"})
+        if request.headers.get("authorization") != f"Bearer {TOKEN}":
+            return httpx.Response(401, json={
+                "error": "Unauthorized", "error_code": "unauthorized"})
+        scope = scope_of.get(path)
+        if scope not in granted:
+            return httpx.Response(403, json={
+                "error": f"Token is missing the '{scope}' scope",
+                "error_code": info_code, "retryable": False})
+        if path == "/api/v1/dosbox/info":
+            return httpx.Response(200, json={
+                "version": "0.84-vc1", "mcp_protocol": "1.16",
+                "features": {"input": True}, "instance_id": "a" * 32})
+        return httpx.Response(200, json={"status": "ok"})
+    return httpx.MockTransport(handler)
+
+
+class TestAttachRefusals:
+    def _conn(self, transport, token=TOKEN):
+        config = Config(base_url="http://127.0.0.1:8386", token=token)
+        return Connection(config, transport=transport)
+
+    def test_a_token_without_read_scope_attaches_through_hello(self):
+        conn = self._conn(_scoped_engine({"input"}))
+        conn.ensure_connected()
+        assert conn.connected
+        assert conn.effective_protocol == "1.16"
+        assert conn.features_known is False
+        assert conn.features == {}
+        status = conn.status()
+        assert status["features_known"] is False
+        assert "read scope" in status["note"]
+        assert status["engine_version"] == "0.84-vc1"
+
+    def test_feature_gated_tools_are_left_to_the_engine_then(self):
+        conn = self._conn(_scoped_engine({"input"}))
+        typed = guard(conn, lambda args: conn.post(
+            "/api/v1/input/type", json={"text": "dir"}),
+            feature="input", tool_name="input_type")({})
+        assert typed == {"status": "ok"}
+
+        # A call the token is not scoped for gets the engine's own code.
+        refused = guard(conn, lambda args: conn.get("/api/v1/status"),
+                        feature="memory", tool_name="mem_read")({})
+        assert refused.isError
+        assert refused.structuredContent["error_code"] == "insufficient_scope"
+        assert refused.structuredContent["http_status"] == 403
+        assert "webserver_token_scopes" in refused.content[0].text
+
+    def test_a_full_token_still_reads_info_and_gates_on_features(self):
+        seen = []
+        conn = self._conn(_scoped_engine({"read", "input"}, seen=seen))
+        conn.ensure_connected()
+        assert conn.features_known is True
+        assert conn.features == {"input": True}
+        assert "/api/v1/hello" not in seen
+        assert "features_known" not in conn.status()
+        result = guard(conn, lambda args: "unreachable", feature="memory",
+                       tool_name="mem_read")({})
+        assert result.isError
+        assert result.structuredContent["error_code"] == "feature_disabled"
+
+    def test_a_wrong_token_is_not_let_in_through_the_public_hello(self):
+        conn = self._conn(_scoped_engine({"input"}), token="f" * 64)
+        with pytest.raises(NotConnected):
+            conn.ensure_connected()
+        assert not conn.connected
+
+    def test_attach_exact_also_rejects_a_wrong_token(self):
+        conn = self._conn(_scoped_engine({"input"}))
+        with pytest.raises(NotConnected, match="rejected the spawn token"):
+            conn.attach_exact("f" * 64)
+        assert not conn.connected
+        assert conn.attach_exact(TOKEN)["mcp_protocol"] == "1.16"
+
+    def test_no_hello_route_means_the_scope_refusal_is_reported(self):
+        conn = self._conn(_scoped_engine({"input"}, hello=False))
+        result = guard(conn, lambda args: "unreachable",
+                       tool_name="dosbox_status")({})
+        assert result.isError
+        assert not conn.connected
+        assert result.structuredContent["error_code"] == "insufficient_scope"
+        assert result.structuredContent["http_status"] == 403
+        text = result.content[0].text
+        assert "missing the 'read' scope" in text
+        assert "webserver_token_scopes" in text
+
+    @pytest.mark.parametrize("bad_hello", [
+        httpx.Response(200, json=["not", "an", "object"]),
+        httpx.Response(200, json={"name": "x", "version": "y"}),
+        httpx.Response(200, content=b"<html>", headers={
+            "content-type": "text/html"}),
+        httpx.Response(200, content=b"{broken", headers={
+            "content-type": "application/json"}),
+        httpx.Response(200, json={"mcp_protocol": "2.0"}),
+        httpx.Response(200, json={"mcp_protocol": {"deep": 1}}),
+    ])
+    def test_a_hello_that_is_no_handshake_does_not_attach(self, bad_hello):
+        def handler(request):
+            if request.url.path == "/api/v1/hello":
+                return bad_hello
+            return httpx.Response(403, json={
+                "error": "Token is missing the 'read' scope",
+                "error_code": "insufficient_scope"})
+
+        conn = self._conn(httpx.MockTransport(handler))
+        with pytest.raises(NotConnected):
+            conn.ensure_connected()
+        assert not conn.connected
+
+    def test_hello_fields_beyond_the_three_are_not_taken_over(self):
+        def handler(request):
+            if request.url.path == "/api/v1/hello":
+                return httpx.Response(200, json={
+                    "name": "e", "version": "v", "mcp_protocol": "1.16",
+                    "features": {"memory": True}, "instance_id": "x",
+                    "capabilities": {"memory": {"state": "on"}}})
+            return httpx.Response(403, json={
+                "error": "no", "error_code": "insufficient_scope"})
+
+        conn = self._conn(httpx.MockTransport(handler))
+        conn.ensure_connected()
+        assert conn.features_known is False
+        assert conn.features == {}
+        assert conn.capabilities == {}
+        assert conn.status()["instance_id"] is None
+
+    @pytest.mark.parametrize("code, expected", [
+        ("forbidden_host", "127.0.0.1"),
+        ("forbidden_origin", "Origin"),
+        ("forbidden_fetch_site", "Sec-Fetch-Site"),
+    ])
+    def test_a_403_on_attach_keeps_its_code_and_hint(self, code, expected):
+        seen = []
+
+        def handler(request):
+            seen.append(request.url.path)
+            return httpx.Response(403, json={
+                "error": "Forbidden", "error_code": code,
+                "retryable": False})
+
+        conn = self._conn(httpx.MockTransport(handler))
+        result = guard(conn, lambda args: "unreachable",
+                       tool_name="dosbox_status")({})
+        assert result.isError
+        assert result.structuredContent["error_code"] == code
+        assert result.structuredContent["http_status"] == 403
+        text = result.content[0].text
+        assert "attach to http://127.0.0.1:8386 failed: Forbidden" in text
+        assert expected in text
+        assert "bridge_start" not in text
+        # Only insufficient_scope falls back to hello.
+        assert "/api/v1/hello" not in seen
+
+    def test_an_attach_refusal_without_a_known_code_keeps_the_generic_hint(self):
+        def handler(request):
+            return httpx.Response(500, json={"error": "boom"})
+
+        conn = self._conn(httpx.MockTransport(handler))
+        result = guard(conn, lambda args: "unreachable", tool_name="t")({})
+        assert result.structuredContent["error_code"] == "not_connected"
+        assert result.structuredContent["http_status"] == 500
+        assert "bridge_status" in result.content[0].text
+
+    def test_detach_forgets_the_scope_limited_state(self):
+        conn = self._conn(_scoped_engine({"input"}))
+        conn.ensure_connected()
+        conn.detach()
+        assert conn.features_known is True
+        assert "note" not in conn.status()
+
+    def test_a_401_on_attach_keeps_its_code_but_not_the_reconnect_hint(self):
+        # "bridge_connect will re-attach" is no advice for a failed
+        # attach: that is what just failed.
+        refused = _make_conn()._attach_refused(
+            DosboxError(401, "unauthorized", "Unauthorized"))
+        result = call_error_result(refused, tool="t")
+        assert result.structuredContent["error_code"] == "unauthorized"
+        assert result.structuredContent["http_status"] == 401
+        assert "bridge_status" in result.content[0].text
+        assert "re-attach" not in result.content[0].text

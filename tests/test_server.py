@@ -1052,3 +1052,81 @@ def test_sigterm_stops_the_spawned_engine(tmp_path):
         if bridge.poll() is None:
             bridge.kill()
         bridge.stdout.close()
+
+
+class TestNonFiniteArguments:
+    """NaN and Infinity pass JSON Schema's "number" and the SDK's JSON
+    parser, then fail inside httpx's JSON encoder with an error that
+    names neither the field nor the reason. They are refused before any
+    handler runs."""
+
+    def test_helper_finds_the_path(self):
+        find = server_module._non_finite_path
+        assert find({"cps": float("nan")}) == "arguments.cps"
+        assert find({"events": [{"t": 1}, {"t": float("inf")}]}) == \
+            "arguments.events[1].t"
+        assert find({"a": {"b": [0.5, float("-inf")]}}) == "arguments.a.b[1]"
+
+    def test_helper_passes_ordinary_values(self):
+        find = server_module._non_finite_path
+        assert find({}) is None
+        assert find({"a": 1, "b": 0.5, "c": "nan", "d": None, "e": True,
+                     "f": [1e308, -1e308], "g": {"h": "Infinity"}}) is None
+
+    @pytest.mark.parametrize("name, args, where", [
+        ("input_type", {"text": "dir", "cps": float("nan")}, "arguments.cps"),
+        ("input_sequence",
+         {"events": [{"key": "KBD_a", "delay_ms": float("nan")}]},
+         "arguments.events[0].delay_ms"),
+        ("input_sequence",
+         {"events": [{"type": "mouse_move", "x_rel": float("nan"),
+                      "y_rel": 0}]},
+         "arguments.events[0].x_rel"),
+    ])
+    def test_refused_with_a_message_naming_the_field(self, name, args, where):
+        seen = []
+
+        def handler(request):
+            seen.append(request.url.path)
+            if request.url.path == "/api/v1/dosbox/info":
+                return httpx.Response(200, json={
+                    "version": "x", "mcp_protocol": "1.16",
+                    "features": {"input": True}})
+            return httpx.Response(200, json={"status": "ok"})
+
+        config = Config(base_url="http://127.0.0.1:8386", token="0" * 64)
+        conn = Connection(config, transport=httpx.MockTransport(handler))
+        is_error, text = _call(build_server(conn, mode="full"), name, args)
+        assert is_error
+        assert where in text
+        assert "finite" in text
+        assert "error_code=invalid_argument" in text
+        # Nothing went out, not even the attach.
+        assert seen == []
+
+    @pytest.mark.parametrize("value", [float("inf"), float("-inf")])
+    def test_an_infinity_never_reaches_the_engine_either(self, value):
+        # A bounded field's schema already refuses it; the check above
+        # is what covers an unbounded one.
+        seen = []
+
+        def handler(request):
+            seen.append(request.url.path)
+            return httpx.Response(200, json={"status": "ok"})
+
+        config = Config(base_url="http://127.0.0.1:8386", token="0" * 64)
+        conn = Connection(config, transport=httpx.MockTransport(handler))
+        is_error, _ = _call(build_server(conn, mode="full"), "input_type",
+                            {"text": "dir", "cps": value})
+        assert is_error
+        assert seen == []
+
+
+def test_registered_tool_features_names_each_tools_gate():
+    features = _build().registered_tool_features()
+    assert set(features) == _build().registered_tool_names()
+    assert features["mem_read"] == "memory"
+    assert features["debug_disassemble"] == "disassemble"
+    assert features["debug_map_set_base"] is None
+    assert features["debug_symbols_load"] is None
+    assert features["bridge_status"] is None

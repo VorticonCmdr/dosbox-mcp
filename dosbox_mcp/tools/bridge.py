@@ -61,7 +61,7 @@ def _connect(conn, manager, mode):
     try:
         conn.ensure_connected()
     except NotConnected as e:
-        return to_error_result(str(e), tool="bridge_connect", code="not_connected")
+        return call_error_result(e, tool="bridge_connect")
     return _status(conn, manager, mode)
 
 

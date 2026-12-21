@@ -141,7 +141,11 @@ def _probe_attach(config: Config) -> int:
     status = conn.status()
     print(f"engine version:  {status['engine_version']}")
     print(f"protocol:        {status['protocol']}")
-    print(f"features:        {json.dumps(status['features'])}")
+    if status.get("features_known") is False:
+        print("features:        unknown (token lacks the read scope; "
+              "attached through /api/v1/hello)")
+    else:
+        print(f"features:        {json.dumps(status['features'])}")
     return 0
 
 

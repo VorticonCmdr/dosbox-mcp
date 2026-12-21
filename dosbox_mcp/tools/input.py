@@ -14,6 +14,9 @@ from ..connection import to_error_result
 # capabilities response to read from at registration time. Keep in sync
 # by hand; drift would show up as the bridge accepting/rejecting a
 # request the engine disagrees with.
+# MaxTypedTextChars. Despite the name the engine compares it with the
+# byte length of the UTF-8 text (std::string::size()), so a string of
+# 4096 characters only fits when all of them are ASCII.
 MAX_TYPED_TEXT_CHARS = 4096
 MIN_TYPING_CPS = 0.1
 MAX_TYPING_CPS = 1000
@@ -208,7 +211,7 @@ def _event_branch(type_name, *, type_required, required=(),
 #
 # 'key' itself is required on a key event. Engines from protocol 1.16
 # on refuse one without a string 'key' (400); older ones fell back to
-# KBD_NONE, a valid name that presses nothing, so a keyless event - or
+# the no-key placeholder (see _NO_KEY), so a keyless event - or
 # a bare {} / {"pressed": true}, which would otherwise match this
 # branch - was armed and "dispatched" as a silent no-op. Requiring it
 # only narrows this one branch (the other three are still kept apart
@@ -252,7 +255,11 @@ def register(server, client, add_tool, feature=None):
                 "text": {
                     "type": "string",
                     "maxLength": MAX_TYPED_TEXT_CHARS,
-                    "description": f"Text to type (max {MAX_TYPED_TEXT_CHARS} chars).",
+                    "description": (
+                        f"Text to type (max {MAX_TYPED_TEXT_CHARS} bytes "
+                        "of UTF-8, which is that many characters for "
+                        "plain ASCII)."
+                    ),
                 },
                 "cps": {
                     "type": "number",
@@ -615,8 +622,35 @@ def register(server, client, add_tool, feature=None):
     )
 
 
+# The key table's placeholder for "no key". It presses nothing; engines
+# from protocol 1.16 on answer 400 to it on the input routes, older ones
+# armed it as a silent no-op. Refused here either way. A recording can
+# still contain it, for a key the recorder had no name for.
+_NO_KEY = "KBD_NONE"
+
+
+def _no_key_error(tool):
+    return to_error_result(
+        f"{_NO_KEY} is not a key: it presses nothing and the engine "
+        "refuses it. Name a real key (KBD_enter, KBD_a, ...); in a "
+        "recording dump, drop the events that carry it.",
+        tool=tool, code="invalid_argument")
+
+
+def _is_no_key(key):
+    return isinstance(key, str) and key.upper() == _NO_KEY
+
+
 def _input_type(client, args):
     import mcp.types as types
+    # The schema's maxLength counts characters; the engine's limit is
+    # in bytes.
+    text_bytes = len(args["text"].encode("utf-8"))
+    if text_bytes > MAX_TYPED_TEXT_CHARS:
+        return to_error_result(
+            f"text is {text_bytes} bytes of UTF-8, the limit is "
+            f"{MAX_TYPED_TEXT_CHARS} - send it in several calls",
+            tool="input_type", code="invalid_argument")
     body = {"text": args["text"]}
     if "cps" in args:
         body["cps"] = args["cps"]
@@ -626,6 +660,8 @@ def _input_type(client, args):
 
 def _input_key(client, args):
     import mcp.types as types
+    if _is_no_key(args["key"]):
+        return _no_key_error("input_key")
     pressed = args.get("pressed", True)
     events = [{"type": "key", "key": args["key"], "pressed": pressed}]
     if pressed:
@@ -649,6 +685,9 @@ def _input_sequence(client, args):
             tool="input_sequence", code="invalid_argument")
     body = {}
     if "events" in args:
+        if any(isinstance(event, dict) and _is_no_key(event.get("key"))
+               for event in args["events"]):
+            return _no_key_error("input_sequence")
         body["events"] = args["events"]
     if "recording" in args:
         body["recording"] = args["recording"]

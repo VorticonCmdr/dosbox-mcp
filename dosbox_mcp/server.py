@@ -4,6 +4,7 @@
 
 import asyncio
 import atexit
+import math
 import os
 import signal
 import sys
@@ -14,7 +15,7 @@ from mcp.server.lowlevel import Server
 import mcp.types as types
 
 from .config import MODES, Config
-from .connection import Connection, guard
+from .connection import Connection, guard, to_error_result
 from .lifecycle import InstanceManager
 from .tools import bridge, session, screen, input as input_tools, memory, freeze, io, cpu, debug, ghidra, media, script, symbols, wait, batch
 
@@ -75,6 +76,29 @@ def _integral_floats_to_ints(value):
     return value
 
 
+def _non_finite_path(value, path="arguments"):
+    """Where in a tool's arguments a NaN or an infinity sits, or None.
+
+    Neither is JSON, but the MCP SDK's parser takes the NaN and
+    Infinity tokens some clients emit, and JSON Schema's "number"
+    matches them. Sent on, httpx refuses to serialise the body and the
+    call fails with an error that names neither the field nor the
+    reason."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return path
+    if isinstance(value, dict):
+        for key, item in value.items():
+            found = _non_finite_path(item, f"{path}.{key}")
+            if found:
+                return found
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            found = _non_finite_path(item, f"{path}[{index}]")
+            if found:
+                return found
+    return None
+
+
 def _make_attach(conn):
     """The spawn-identity check for bridge_start: authenticate against
     the child with the token from the config dir the manager created.
@@ -101,6 +125,8 @@ def build_server(conn, mode: str = "full", manager=None):
 
     server = Server("dosbox-mcp")
     registry = {}
+    # name -> the engine feature the tool is gated on (None: ungated).
+    features = {}
 
     def add_tool(name, description, schema, handler, risk, title,
                  interact_ok=False, idempotent=False, feature=None,
@@ -129,6 +155,7 @@ def build_server(conn, mode: str = "full", manager=None):
                 destructiveHint=(risk == "destructive"),
                 idempotentHint=idempotent,
             )
+        features[name] = feature if needs_connection else None
         registry[name] = (
             types.Tool(
                 name=name,
@@ -190,6 +217,12 @@ def build_server(conn, mode: str = "full", manager=None):
         if name not in registry:
             raise ValueError(f"unknown tool: {name}")
         _, handler = registry[name]
+        non_finite = _non_finite_path(arguments or {})
+        if non_finite:
+            return to_error_result(
+                f"{non_finite} is not a finite number (NaN and Infinity "
+                "are not valid JSON numbers and no tool takes them)",
+                tool=name, code="invalid_argument")
         # Every handler is sync and makes a blocking httpx call (client.py's
         # 30s flat timeout). The SDK already dispatches each request as its
         # own anyio task (see Server.run's task group), but calling a sync
@@ -208,6 +241,8 @@ def build_server(conn, mode: str = "full", manager=None):
         return set(registry.keys())
 
     server.registered_tool_names = _registered_tool_names
+    # For the docs tests: the tool tables name each tool's feature.
+    server.registered_tool_features = lambda: dict(features)
     # Exposed so _run() can stop what this bridge spawned when the
     # server exits, whether or not the caller passed its own manager.
     server.instance_manager = manager

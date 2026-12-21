@@ -239,3 +239,46 @@ def test_schema_accepts_the_largest_values():
         {"op": "port_write", "port": 0x60, "value": 0xFFFF, "width": 2},
         {"op": "freeze_set", "address": 100, "value": 0xFFFFFFFF, "width": 4},
     ]}, _schema())
+
+
+# ---------------------------------------------------------------------
+# Numeric-string segments (the spelling mem_read takes)
+# ---------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("given, sent", [
+    ("0x40", 0x40), ("64", 64), ("0X0040", 0x40), ("0", 0),
+    ("0xFFFF", 0xFFFF), (0x40, 0x40), ("DS", "ds"), ("cs", "cs"),
+])
+def test_segment_is_sent_as_the_engine_takes_it(given, sent):
+    client = _FakeClient()
+    ops = [{"op": "mem_read", "segment": given, "offset": 0, "len": 2}]
+    jsonschema.validate(instance={"ops": ops}, schema=_schema())
+
+    _batch_execute(client, {"ops": ops})
+
+    assert client.last_json["ops"][0]["segment"] == sent
+    assert type(client.last_json["ops"][0]["segment"]) is type(sent)
+    # The caller's op is left as it was.
+    assert ops[0]["segment"] == given
+
+
+@pytest.mark.parametrize("bad", [
+    "0x10000", "-1", "bx", "", "0x", "4 0", "1e3", 0x10000, -1, True,
+    "../etc", "cs/0",
+])
+def test_a_bad_segment_is_refused_before_any_request(bad):
+    client = _FakeClient()
+    ops = [{"op": "cpu_read"},
+           {"op": "mem_write", "segment": bad, "offset": 0, "data": "AA=="}]
+    result = _batch_execute(client, {"ops": ops})
+    assert result.isError
+    assert "ops[1]" in result.content[0].text
+    assert client.last_path is None
+
+
+def test_ops_without_a_segment_pass_through_unchanged():
+    client = _FakeClient()
+    ops = [{"op": "mem_read", "offset": 4660, "len": 2}, {"op": "cpu_read"}]
+    _batch_execute(client, {"ops": ops})
+    assert client.last_json == {"ops": ops}

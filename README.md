@@ -99,7 +99,7 @@ The bridge talks to loopback addresses only; it will not reach out to a remote m
 
 ## What the agent gets
 
-Roughly seventy tools across these areas — how many an agent actually sees depends on `mode` and
+88 tools across these areas - how many an agent actually sees depends on `mode` and
 what the attached engine build supports:
 
 - **Bridge** — `bridge_status`, `bridge_connect`, `bridge_disconnect`, `bridge_start`,
@@ -149,10 +149,63 @@ what the attached engine build supports:
 You choose how much reach an agent has, from read-only observation (`mode = observe`) to full
 control (`mode = full`, the default) — see the Configuration table above.
 
+### Errors
+
+A failed call comes back with `isError` set and the same shape whatever went wrong, so an agent
+can branch on the engine's `error_code` instead of on the wording:
+
+```
+[drive_mount POST /api/v1/drive/mount] Blocked by mount policy. mount_status lists the allowed roots. ...
+[error_code=outside_whitelist http_status=400 retryable=false]
+```
+
+- The text is one block. The readable part comes first: tool and route in brackets, the engine's
+  message, and a hint where the bridge has one. The last line is always the trailer:
+  `error_code`, `http_status` (the engine's HTTP status, left out when the bridge refused the call
+  itself, e.g. `invalid_argument`), `retryable`, and `retry_after_s` when the engine sent
+  `Retry-After`.
+- `structuredContent` carries the same facts for clients that read it: `error_code`,
+  `http_status` (`null` for a bridge-side refusal), `retryable`, `message`, and `tool`, `route`,
+  `hint`, `retry_after_s` when there is one.
+
+`error_code` is the engine's own code (PROTOCOL.md lists them), `unknown` when the engine sent
+none, or one of the bridge's: `not_connected`, `timeout`, `bad_request`, `engine_restarted`,
+`feature_disabled`, `invalid_argument`, `unexpected_response`, `lifecycle_error`.
+
+### Engine token scopes
+
+An engine can restrict its token with `webserver_token_scopes` (unset by default: the token does
+everything). The bridge needs these scopes for these tools; a call the token is not scoped for
+fails with 403 `insufficient_scope`:
+
+| Scope | Tools |
+|---|---|
+| *(none)* | `bridge_*`, `session_info`, the Ghidra mapping tools except `debug_map_auto`, the symbol tools |
+| `read` | `dosbox_status`, `mem_read`, `mem_search`, `mem_scan`, `mem_snapshot`, `mem_diff`, `mem_allocations`, `dos_memory_map`, `dos_ems_status`, `dos_xms_status`, `freeze_list`, `cpu_read_registers`, `port_read`, `drive_list`, `mount_status`, `mount_images`, `debug_map_auto`, `wait_for` |
+| `write` | `mem_write`, `mem_alloc`, `mem_free`, `freeze_set`, `freeze_clear`, `cpu_write_register`, `port_write`, `batch_execute` |
+| `input` | `input_*`, `replay_*`, `record_*`, `recordings_list`, `recording_delete`, `mouse_*` |
+| `media` | `screen_text`, `screen_capture`, `screen_info`, `video_capture_*` |
+| `debug` | every `debug_*` tool that reaches the engine, `debug_disassemble`, `debug_backtrace` and `debug_call` included |
+| `script` | `script_*` |
+| `control` | `dosbox_shutdown`, `drive_swap`, `drive_mount`, `mount_lock` |
+
+Three tools need a second scope depending on their arguments: `wait_for` needs the scope of what
+it waits on (`media` for `text` and `screen_change`, `input` for `replay_done`, `debug` for
+`stopped`, `script` for `script_done`), `batch_execute` needs `read` for any op that returns data
+(`mem_read`, `cpu_read`, `port_read`, `mem_cas`), and `mem_write` with `expected` needs `read`.
+
+Attaching itself needs no scope. The bridge reads `dosbox/info` when the token has `read`; when
+it does not, the engine's 403 still proves the token is valid, and the bridge takes the protocol
+version from the public `hello` route instead. `bridge_status` then reports
+`features_known: false`: features, capabilities and `instance_id` are unknown, tools are not
+checked against features (the engine answers for itself), and an engine restart cannot be told
+apart from a stale token.
+
 ## Pairs with Ghidra for reverse engineering
 
 The `debugger` feature (execution control: pause/step/continue and
-breakpoints) plus the address-mapping and symbol tools let an agent
+breakpoints) plus the address-mapping and symbol tools (which need no
+engine feature at all) let an agent
 combine this bridge with a separate Ghidra MCP server: analyze a
 program statically in Ghidra, then set breakpoints and interpret a
 paused CPU state against the exact same addresses live in DOSBox. The

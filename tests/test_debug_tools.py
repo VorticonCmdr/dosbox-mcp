@@ -4,6 +4,8 @@
 
 import json
 
+import pytest
+
 from dosbox_mcp.tools.debug import (
     _backtrace,
     _breakpoint_add,
@@ -626,3 +628,113 @@ class TestDebugCall:
         result = json.loads(_call(client, dict(self._BASE))[0].text)
 
         assert result == {"status": "not_paused"}
+
+
+class TestEngineBounds:
+    """The schemas follow the engine's own checks (src/webserver/
+    debug.cpp, disassemble.cpp, debug_call.cpp): offsets are 32-bit, as
+    protected-mode code needs."""
+
+    @staticmethod
+    def _schemas():
+        from dosbox_mcp.tools import debug
+
+        captured = {}
+
+        def add_tool(name, schema=None, **kwargs):
+            captured[name] = schema
+
+        debug.register(server=None, client=None, add_tool=add_tool)
+        return captured
+
+    def _validates(self, name, instance):
+        import jsonschema
+        try:
+            jsonschema.validate(instance=instance, schema=self._schemas()[name])
+            return True
+        except jsonschema.ValidationError:
+            return False
+
+    @pytest.mark.parametrize("name, args", [
+        ("debug_run_to", {"segment": 0x1B}),
+        ("debug_breakpoint_add", {"type": "execute", "segment": 0x1B}),
+        ("debug_breakpoint_add", {"type": "memory", "segment": 0x23}),
+        ("debug_watch_add", {"name": "hp", "segment": 0x23}),
+        ("debug_disassemble", {"segment": 0x1B, "count": 4}),
+    ])
+    def test_offset_is_32_bit(self, name, args):
+        assert self._validates(name, {**args, "offset": 0x10000})
+        assert self._validates(name, {**args, "offset": 0xFFFFFFFF})
+        assert not self._validates(name, {**args, "offset": 0x100000000})
+        assert not self._validates(name, {**args, "offset": -1})
+
+    def test_condition_offset_and_value_are_32_bit(self):
+        def bp(condition):
+            return {"type": "execute", "segment": 0x1B, "offset": 0,
+                    "condition": condition}
+        mem = {"segment": 0x23, "width": 4, "op": "eq"}
+        assert self._validates("debug_breakpoint_add", bp(
+            {**mem, "offset": 0xFFFFFFFF, "value": 0xFFFFFFFF}))
+        assert not self._validates("debug_breakpoint_add", bp(
+            {**mem, "offset": 0x100000000, "value": 0}))
+        assert not self._validates("debug_breakpoint_add", bp(
+            {**mem, "offset": 0, "value": 0x100000000}))
+        assert not self._validates("debug_breakpoint_add", bp(
+            {"register": "eax", "op": "eq", "value": -1}))
+
+    def test_segment_stays_16_bit(self):
+        assert not self._validates(
+            "debug_run_to", {"segment": 0x10000, "offset": 0})
+
+    def test_a_32_bit_offset_reaches_the_engine(self):
+        client = _FakeClient({"status": "running"})
+        _run_to(client, {"segment": 0x1B, "offset": 0x00401000})
+        assert client.last_kwargs["json"]["offset"] == 0x00401000
+        client = _FakeClient({"segment": 0x1B, "instructions": []})
+        _disassemble(client, {"segment": 0x1B, "offset": 0x00401000,
+                              "count": 2})
+        assert client.last_path == "/api/v1/debug/disassemble/27/4198400/2"
+
+    def test_debug_call_max_diff_bytes_takes_zero_and_stops_at_16_mib(self):
+        base = {"kind": "far16", "segment": 0x1000, "offset": 0}
+        assert self._validates("debug_call", {**base, "max_diff_bytes": 0})
+        assert self._validates(
+            "debug_call", {**base, "max_diff_bytes": 16 * 1024 * 1024})
+        assert not self._validates(
+            "debug_call", {**base, "max_diff_bytes": 16 * 1024 * 1024 + 1})
+        assert not self._validates("debug_call", {**base, "max_diff_bytes": -1})
+
+    def test_breakpoint_delete_id_and_index_are_not_negative(self):
+        assert self._validates("debug_breakpoint_delete", {"id": 0})
+        assert self._validates("debug_breakpoint_delete", {"id": 2**63 - 1})
+        assert not self._validates("debug_breakpoint_delete", {"id": -1})
+        assert not self._validates("debug_breakpoint_delete", {"id": 2**63})
+        assert not self._validates("debug_breakpoint_delete", {"index": -1})
+        assert not self._validates(
+            "debug_breakpoint_delete", {"index": 0x100000000})
+
+    def test_watch_name_must_not_be_empty(self):
+        watch = {"segment": 0x40, "offset": 0x17}
+        assert not self._validates("debug_watch_add", {**watch, "name": ""})
+        assert self._validates("debug_watch_add", {**watch, "name": "x"})
+        assert not self._validates(
+            "debug_watch_add", {**watch, "name": "x" * 16})
+
+    def test_watch_name_is_measured_in_bytes(self):
+        # 15 characters, 30 bytes: inside the schema, outside the engine.
+        client = _FakeClient({"status": "added"})
+        result = _watch_add(client, {"name": "\u00e9" * 15, "segment": 0x40,
+                                     "offset": 0x17})
+        assert result.isError
+        assert "30" in result.content[0].text
+        assert client.last_path is None
+        assert _watch_add(client, {"name": "", "segment": 0,
+                                   "offset": 0}).isError
+        _watch_add(client, {"name": "x" * 15, "segment": 0x40, "offset": 0x17})
+        assert client.last_path == "/api/v1/debug/watches"
+
+    def test_watch_delete_address_is_32_bit(self):
+        assert self._validates("debug_watch_delete", {"address": 0xFFFFFFFF})
+        assert not self._validates("debug_watch_delete", {"address": -1})
+        assert not self._validates(
+            "debug_watch_delete", {"address": 0x100000000})

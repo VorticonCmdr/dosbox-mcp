@@ -273,33 +273,44 @@ techniques depending on what "something happening" means. Picking the
 wrong one either wastes a lot of round trips or gives you a screenshot
 that's a second late.
 
-**A. You know what code touches the location (exact, CPU truly halts).**
-If the event is "this routine runs" - a specific instruction, an INT
-21h call, code reaching a physical address - use a real breakpoint:
+**A. You want the CPU to halt when it happens (exact).** If the event
+is "this routine runs" - a specific instruction, an INT 21h call - or
+"this byte is written or read", use a real breakpoint:
 `debug_breakpoint_add` (`execute`, `interrupt`, or `memory` type),
-`debug_continue`, poll `debug_status` until `debugging: true`. The CPU
+`debug_continue`, then `debug_wait` until it reports the stop. The CPU
 is now actually stopped, so there is no rush and no drift: `mem_read`/
 `cpu_read_registers` to log state, `screen_capture` for a pixel-perfect
 screenshot of that exact instant (or `screen_text` if it's a text-mode
 moment), then `debug_breakpoint_add`/`debug_continue` again. This is
 the same mechanism the Ghidra workflow above uses.
 
-One easy misread: the `memory` breakpoint type is not a data
-watchpoint. Per its own contract it stops when *execution reaches*
-that segment:offset - the same effect as `execute`, just classified
-differently by the engine. It will not fire because a byte's value
-changed unless an instruction is physically executing there (relevant
-for self-modifying code, not for "notify me when this variable
-changes").
+The `memory` type is the data watchpoint: it stops when the byte at
+segment:offset changes value (`trigger: "write"`, the default) or is
+read (`trigger: "read"`), not when execution reaches that address -
+that is what `execute` is for. So "notify me when this variable
+changes" is one call, and you do not need to know which instruction
+does it:
 
-**B. You don't know which instruction touches it - you just want to
-watch a value (approximate timing, runs entirely in-engine).** There
-is no data watchpoint in this toolchain today: neither the debug
-routes nor dbxdebug's GDB client implement a break-on-write/read trap
-(GDB RSP has packet types for that; nothing here sends them yet). The
-practical substitute is a Lua script that polls the address itself,
-frame by frame, on the emulation thread - far cheaper than the agent
-polling `mem_read` over HTTP every frame:
+`{"type": "memory", "segment": 64, "offset": 23}`
+
+Know its limits before trusting a quiet one:
+
+- It needs a heavy-debugger build of the engine. A build without one
+  answers 501 at once instead of taking a breakpoint that would never
+  fire; `dosbox_status` with `detail: true` shows
+  `info.capabilities.debugger` ahead of time.
+- It covers exactly one byte. Watch a word with two breakpoints, one
+  per byte, or a store that only changes the other half goes unseen.
+- The write trigger compares values, it does not trap the store: a
+  store that writes back the same value is invisible.
+- The stop is reported at the instruction after the store, so
+  `debug_disassemble` a few bytes back from CS:EIP to see the writer.
+
+**B. You would rather not halt, or the build has no heavy debugger
+(approximate timing, runs entirely in-engine).** A Lua script can poll
+the address itself, frame by frame, on the emulation thread - far
+cheaper than the agent polling `mem_read` over HTTP every frame, and
+the guest keeps running while it logs:
 
 ```lua
 -- Watches one byte and records every change it sees.

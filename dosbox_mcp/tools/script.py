@@ -29,7 +29,9 @@ def register(server, client, add_tool, feature=None):
             "swapping, pixel-level screen capture, or absolute mouse "
             "positioning - use the dedicated tools for those. "
             "name (letters/digits/-/_, <=64 chars, default \"unnamed\") "
-            "tags the run; seed fixes math.random()'s sequence; "
+            "tags the run; seed fixes math.random()'s sequence and "
+            "the order pairs() walks string keys in (without a seed "
+            "that order differs from load to load); "
             "debug:true writes a timestamped trace log to disk, readable "
             "via script_log even after the script finishes or errors. "
             "The source may contain UTF-8 (comments, strings), at most "
@@ -39,12 +41,22 @@ def register(server, client, add_tool, feature=None):
             "(no key on the US layout). Functions that yield "
             "(dosbox.wait_frames and the like) raise an error when "
             "called inside a coroutine the script created itself - call "
-            "them from the script's main body. "
+            "them from the script's main body. Only allowlisted "
+            "library functions exist (no load, require, getmetatable, "
+            "setmetatable, raw*, collectgarbage, string.dump; no os, "
+            "io, debug, package). print() goes to the script log like "
+            "dosbox.log. Some library calls raise an error above a "
+            "per-call cap, e.g. 'pattern too complex for this subject' "
+            "or 'string.rep: result too long' (2 MiB). Keys still held "
+            "and an overlay without a duration are taken back when the "
+            "script ends. "
             "Rejected while a script is already running - call "
             "script_stop first. Rate-limited to one accepted load per 2 "
             "seconds; a 429's message names the wait. A load the engine "
             "refuses with 400 (a compile error) can be sent again after "
-            "100 ms, so fixing a script does not cost the full wait."
+            "100 ms, so fixing a script does not cost the full wait; a "
+            "compile that was slow is followed by a longer pause (up to "
+            "2 s), and one that takes over 250 ms is itself a 400."
         ),
         risk="mutate_guest",
         title="Load Script",
@@ -100,7 +112,9 @@ def register(server, client, add_tool, feature=None):
             "after it finished, failed or was stopped: no reload is "
             "needed, and the new run starts from a fresh Lua state "
             "with no globals left over from the earlier one. Refused "
-            "(400) with nothing loaded or while the script is running."
+            "(400) with nothing loaded or while the script is running, "
+            "and with 429 (wait a moment and retry) right after a "
+            "start that kept the emulator busy."
         ),
         risk="mutate_guest",
         title="Start Script",

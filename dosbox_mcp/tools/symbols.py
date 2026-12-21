@@ -65,6 +65,9 @@ MaxSymbols = 20000
 # reached. 8 MiB is generously above any real Ghidra function+global
 # listing, which runs low single-digit MB even for a large program.
 MaxTextLength = 8 * 1024 * 1024
+# Deepest array/object nesting a JSON paste may have and still be read
+# as JSON. A Ghidra listing is {"functions": [{...}]} - three levels.
+MaxJsonDepth = 32
 
 _LINE_RE = re.compile(
     r"^(?P<name>\S+)\s+(?:at|@)\s+(?P<addr>[0-9A-Fa-f]{1,4}:[0-9A-Fa-f]{1,8}"
@@ -209,15 +212,45 @@ def _parse_address(token):
         return None
 
 
+def _json_nesting_exceeds(text, limit):
+    """Whether text opens more than `limit` arrays/objects inside one
+    another, counting brackets outside JSON strings. Says nothing about
+    whether text is valid JSON."""
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch in "[{":
+            depth += 1
+            if depth > limit:
+                return True
+        elif ch in "]}":
+            depth = max(0, depth - 1)
+    return False
+
+
 def _parse_json_entries(text):
+    # Checked here, not left to the decoder: how deep json.loads goes
+    # before it gives up depends on the interpreter (RecursionError at
+    # about 1000 levels up to Python 3.13, no such limit in the 3.14
+    # decoder), and a deeply nested paste is not a symbol list on any
+    # of them.
+    if _json_nesting_exceeds(text, MaxJsonDepth):
+        return None
     try:
         data = json.loads(text)
     except Exception:
-        # Not just json.JSONDecodeError/TypeError - pathologically deep
-        # nesting (e.g. a truncated/malformed paste with many
-        # unbalanced brackets) makes CPython's decoder raise
-        # RecursionError instead, since it recurses per nesting level.
-        # Either way this text isn't usable as JSON, so fall back to
+        # Not just json.JSONDecodeError/TypeError: whatever the decoder
+        # raises, this text isn't usable as JSON, so fall back to
         # line-based parsing rather than let the error escape and turn
         # a load this module promises degrades gracefully into an
         # opaque tool failure.

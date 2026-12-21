@@ -86,6 +86,16 @@ Once shutdown has begun, any route can answer 503 with `error_code`
 `shutting_down`, ahead of the Host, origin and token checks. It is not
 retryable against the same process: the instance is going away.
 
+An engine may bound how long one connection can keep a request or a
+response going (dosbox-automation, since 1.16.0: 30 seconds of socket
+wait in total to deliver one request and 60 seconds to take one
+response, on top of the timeout on each single read and write; the
+connection is closed when the budget is used up). At shutdown it
+reads no further request, lets responses already on their way out
+finish for 500 ms, and cuts whatever is still connected after that.
+A client that sends its request whole and reads the answer promptly
+never meets either limit.
+
 ### Instance identity (since 1.13.0)
 
 A 401 mid-session is ambiguous: it could be a stale token on the
@@ -129,16 +139,41 @@ behavior - a client that has never heard of scopes still gets a
 well-formed, already-documented error shape on the rare request that
 hits one.
 
-Two routes need a second scope that depends on the request body, and
+Three routes need a second scope that depends on the request, and
 answer the same 403 `insufficient_scope` from the handler once the
-body has parsed (dosbox-automation, since 1.16.0). `POST /wait` (read)
+request has parsed (dosbox-automation, since 1.16.0). `POST /wait` (read)
 also needs the scope of what it waits on, since the answer tells as
 much as reading that thing would: media for `text` and
 `screen_change`, input for `replay_done`, debug for `stopped`, script
 for `script_done`; `frames`, `memory` and `program` need read alone.
 `POST /batch` (write) also needs read when it contains an op that
-hands data back: `mem_read`, `cpu_read`, `port_read`, and `mem_cas`,
-whose conflict answer carries the bytes found.
+hands data back: `mem_read`, `cpu_read`, `port_read`, `mem_cas`,
+whose conflict answer carries the bytes found, and a `mem_write`
+whose `segment` is a register name, whose result carries the resolved
+address and with it the register's base. `PUT /memory/{...}` (write)
+also needs read in two cases: with an `If-Match` header, since hit or
+miss tells what is in memory and the 412 answer carries the bytes
+found, and when `{segment}` is a register name, since the address
+echoed back and the range errors follow from the register's value. A
+write to a plain offset or a numeric segment without `If-Match` needs
+write alone. An engine that does not make these checks yet lets such
+a write through on write alone; a client should not count on either.
+
+The scope check runs after the token check: a request with a bad
+token is always 401, and 403 `insufficient_scope` is only ever sent
+to a valid token. A client whose token lacks read can therefore still
+attach: `dosbox/info` answering 403 `insufficient_scope` proves the
+token is good, and the protocol version is on the unauthenticated
+`hello` route. Such a client knows neither `features` nor
+`instance_id`; it should send its requests and let the engine's 403,
+501 or success answer speak, rather than refuse them on an empty
+feature set. The bridge needs these scopes: none to attach; read for
+status, memory reads, searches, snapshots and diffs, allocation and
+DOS memory listings, the freeze list, register and port reads, drive
+and mount listings, and `wait`; write for memory writes, allocation,
+freezes, register and port writes, and `batch`; input, media, debug,
+script and control for the route groups of the same purpose
+(`drive/swap`, `drive/mount`, `mount/lock` and shutdown are control).
 
 A script running under `script/load`/`script/start` executes on the
 engine's own emulation thread and reaches memory, input, and capture
@@ -169,7 +204,10 @@ Its purpose is diagnostics before authentication: a client can
 distinguish "no instance on this port" from "instance present, token
 missing" and report precisely. Because it is unauthenticated, it must
 never expose configuration, state, or anything beyond these three
-fields.
+fields. It is also where a client whose token may not read
+`dosbox/info` gets the protocol version (see "Token scopes"); it
+proves nothing about the token, which only an authenticated route
+can.
 
 ### GET /api/v1/dosbox/info (authenticated)
 
@@ -240,20 +278,23 @@ Semantics that are part of the contract, not just the schemas:
 - Memory routes address guest physical memory with plain integer
   offsets; JSON output (base64 payload) is selected with an
   `Accept: application/json` header, binary is the default.
-- The memory, freeze, port, CPU register, batch and debugger routes
-  take the numbers in a JSON request body as JSON integers, in range
-  for their field (since 1.16.0). A float (`2.0` and `1e3` included),
-  a boolean, a numeric string, a negative number where the field is
-  unsigned, or a value past the field's range is a 400 naming the
+- The memory, freeze, port, CPU register, batch, wait and debugger
+  routes take the numbers in a JSON request body as JSON integers, in
+  range for their field (since 1.16.0). A float (`2.0` and `1e3`
+  included), a boolean, a numeric string, a negative number where the
+  field is unsigned, or a value past the field's range is a 400 naming the
   field; nothing is cast, wrapped or cut down. An integer of 2^63 or
   more is out of range for every field and is a 400 too, on the
   debugger routes included; it never wraps. A `value` that travels
   with a `width` (`memory/search`, `memory/freeze`, `io/port`, the
-  `port_write` and `freeze_set` batch ops) must fit that width:
-  0..255, 0..65535 or 0..4294967295. A client should send integers
-  everywhere an integer is meant; the mouse deltas and event times of
-  `input/sequence` and `cps` of `input/type` are the fields that take
-  a fractional number.
+  `port_write` and `freeze_set` batch ops, a `memory` wait) must fit
+  that width: 0..255, 0..65535 or 0..4294967295. For `POST /wait` the
+  rule covers `timeout_ms`, `count`, `addr`, `width` and `value`. A
+  client should send integers everywhere an integer is meant; the
+  mouse deltas and event times (`t`, `delay_ms`) of `input/sequence`
+  and `cps` of `input/type` are the fields that take a fractional
+  number, and they must still be JSON numbers. `frame` on an input
+  event is an integer under this rule, 0..1000000000.
 - A memory route whose address range touches a page the guest's own
   page tables do not map (paging on, page not present) answers 409
   with `error_code` `page_not_present` (since 1.16.0). Nothing was
@@ -282,6 +323,10 @@ Semantics that are part of the contract, not just the schemas:
   because its page was unmapped when the breakpoint was disarmed.
   Before 1.16.0 the plain memory read, `memory/search` and the batch
   ops returned the trap byte.
+  A write through the API over an armed breakpoint's trap byte
+  (`memory/{...}` PUT, a batch write, a freeze, a script) leaves the
+  breakpoint armed: the written byte is what reads return from then
+  on and what is in memory once the breakpoint is disarmed.
 - `PUT /cpu/register {register, value}`: in real and virtual 8086 mode
   a segment register takes any 16-bit value, CS included. In protected
   mode (since 1.16.0) a segment register is loaded the way a guest MOV
@@ -296,6 +341,9 @@ Semantics that are part of the contract, not just the schemas:
   batch op reports the first two as its own `status`
   `register_rejected` and the third as `page_not_present`, each with a
   `message`, and counts as a failed op for `on_error`.
+  The route writes `eax`, `ebx`, `ecx`, `edx`, `esi`, `edi`, `esp`,
+  `ebp` and the six segment registers. Any other name, `eip` and
+  `flags` included, is a 400 with `error_code` `unknown_register`.
 - `{segment}` in the memory routes is either a register name
   (`cs`/`ds`/`es`/`fs`/`gs`/`ss`, case-insensitive) or a numeric
   paragraph value 0x0000-0xFFFF; `{offset}` is then relative to it. The
@@ -312,6 +360,11 @@ Semantics that are part of the contract, not just the schemas:
   not an error body, so a client can re-read and retry instead of
   guessing. Omitting `If-Match` writes unconditionally, as before.
   Base64 that does not decode, in `data` or in `If-Match`, is a 400.
+  The 200 answer is `{"memory": {"addr"}}`, the address written.
+  With token scopes configured, the `If-Match` form and a write
+  through a segment register name need read on top of write (403
+  `insufficient_scope` otherwise), since the answer discloses guest
+  state.
 - `POST /memory/search` caps how many matches it returns: `matches` has
   at most `limit` entries (request field, default 256, max 4096, not
   the scan span - the span cap is separately 16 MB). `total` reports
@@ -330,11 +383,11 @@ Semantics that are part of the contract, not just the schemas:
   high for the span, since verifying that many candidate matches could
   risk the request's time budget. If an execute breakpoint is armed
   inside the scanned range, the scan reads through its patched trap
-  byte to the real instruction underneath; a plain memory read over the
-  same address sees the trap, not the original byte. Breakpoints are
-  only armed while the guest runs (see the debugger group), so this
-  difference exists only then: while the debugger is paused guest
-  memory holds no trap bytes at all.
+  byte to the real instruction underneath, like every other read
+  (before 1.16.0 a plain memory read over the same address saw the
+  trap). Breakpoints are only armed while the guest runs (see the
+  debugger group): while the debugger is paused guest memory holds no
+  trap bytes at all.
 - `POST /memory/snapshot {start, end}` captures a range (max 16 MB) and
   returns a `handle`. `POST /memory/diff {handle, op}` compares current
   memory against it: `op` is `changed`, `unchanged` (or its synonym
@@ -374,7 +427,8 @@ Semantics that are part of the contract, not just the schemas:
   is a divisor: the image is shrunk to 1/scale of its width and height
   with a box filter. It never enlarges.
 - `video/frame`, `video/frame/info` and `video/text` each send an
-  `ETag` and honor `If-None-Match` with a 304. Since 1.16.0 an ETag
+  `ETag` with a 200 or 304 and honor `If-None-Match` with a 304. An
+  error response carries no `ETag`. Since 1.16.0 an ETag
   stands for the exact response it came with - for `video/frame` the
   frame together with format, quality or png_level, scale and crop;
   for `video/text` every field of the body, so a cursor move alone
@@ -402,17 +456,22 @@ Semantics that are part of the contract, not just the schemas:
   `bytes_written` describe the current (or, after a stop, the most
   recently finished) recording, and keep reporting its final values
   after it stops - checking status right after stopping is the normal
-  sequence. All are absent/zero if no video capture has run yet this
-  session. `elapsed_ms` is measured from when the file was actually
-  created, not from the `start` call (the state is `Pending` and no
-  file exists until the first frame arrives), and is frozen at the
+  sequence. `capture/video/start` resets them, and `last_stop_reason`
+  with them: from the start call until the new recording writes its
+  first frame the status shows no path and zero counters, not the
+  recording before. All are absent/zero if no video capture has run
+  yet this session. `elapsed_ms` is measured from when the file was
+  actually created, not from the `start` call (the state is `Pending`
+  and no file exists until the first frame arrives), and is frozen at the
   recording's real duration once it stops rather than climbing with
   wall-clock time. `frames` staying at 0 while `capturing` is `true` is
   the clearest sign a capture never actually wrote anything - e.g. the
   emulator sat paused or minimized the whole time. `bytes_written`
   is a 64-bit count and passes 2^31 on long recordings.
   `last_stop_reason` says why the most recent capture ended: `none`
-  (none has ended yet), `clean`, `write_error`, `disk_space_low`, or
+  (none has ended yet, one is pending or running, or the last one was
+  stopped before its first frame and left no file), `clean`,
+  `write_error`, `disk_space_low`, or
   since 1.16.0 `size_limit`: the file reached the 4 GB limit of the
   AVI 1.0 format and the engine stopped the recording cleanly. The
   file is finished and playable; only the frame that did not fit is
@@ -468,7 +527,10 @@ Semantics that are part of the contract, not just the schemas:
 - `dos/internals`' `memoryMap` walks the same MCB chain and is subject
   to the identical truncation risk, surfaced as `memoryMapTruncated`
   (added alongside the allocation routes above, since both read the
-  same underlying chain-walk primitive).
+  same underlying chain-walk primitive). Each entry's `type` is the
+  MCB signature as a one-letter string, `"M"` or `"Z"` for the last
+  block of a chain (since 1.16.0). Earlier engines sent the byte as
+  an integer (77, 90); a client should take both.
 - `GET/POST/DELETE /memory/freeze`: `address`, `value` and `width` of
   the POST are integers under the rule above. `DELETE` clears every
   freeze only for an empty body or `{}` and removes one for
@@ -521,13 +583,24 @@ Semantics that are part of the contract, not just the schemas:
   canonical paths `mount/policy`, `mount/images` and
   `mount/directories` return.
   `drive/mount` answers 400 `path_too_long` when the resolved
-  directory, with its trailing separator, is longer than 511 bytes
+  directory, with its trailing separator, is longer than 431 bytes
   (since 1.16.0; such a path used to be cut off and some other
-  directory mounted). Both routes answer 409 `page_not_present` under
-  the first-megabyte rule above.
+  directory mounted). The limit leaves room for a full DOS path of 80
+  bytes below the directory. Both routes answer 409
+  `page_not_present` under the first-megabyte rule above.
+  A directory mounted through `drive/mount` reports the same disk to
+  the guest as a bare `MOUNT` of it: about 500 MB with 250 MB free,
+  and the floppy media byte on A: and B: (since 1.16.0; it used to
+  report a disk with no room on it). Replacing a directory mount does
+  not look at open files: a file the guest still has open on the old
+  drive keeps working on its host file.
 - `GET /mount/directories` lists the configured mount bases when
   called without `path`, and the immediate subdirectories of `path`
-  otherwise. It applies the same rule in the same order (since
+  otherwise. Only a missing parameter lists the bases: `path=` with
+  an empty value is a path outside them and gets the 403 (since
+  1.16.0). A `parent` of `""` in a listing means the level above is
+  the bases view, which a client asks for by leaving `path` out. It
+  applies the same rule in the same order (since
   1.16.0): 403 `outside_whitelist` comes first and covers everything
   outside the bases, nonexistent paths, files and symlinked aliases
   included; only for a path inside the bases does it answer 400
@@ -567,6 +640,14 @@ Semantics that are part of the contract, not just the schemas:
   (since 1.16.0): a key event needs a string `key` (one without used
   to be armed and press nothing), and `x_rel`, `y_rel` and `delta`
   must be finite numbers within -32767..32767. Each is a 400.
+  `KBD_NONE`, the key table's no-key placeholder, is refused (400).
+  `t` and `delay_ms` must be JSON numbers and `frame` a JSON integer
+  in 0..1000000000; a boolean, a string or a fractional `frame` is a
+  400.
+  An empty `events` array is accepted and schedules nothing
+  (`events_scheduled: 0`); so does `input/type` for text in which no
+  character has a key (`typed: 0`). Neither touches what
+  `input/replay/status` reports about the chain that ran last.
   `frame` numbers count from the first frame rendered after the chain
   was armed: `frame: 0` fires on that frame, never on the one in
   progress when the request arrived. `frame` belongs on every event
@@ -648,6 +729,12 @@ Semantics that are part of the contract, not just the schemas:
   specifically so a replay can't re-record itself.
 - A recording dump (`events` of `POST /input/record/stop`) is a valid
   `events` array for `POST /input/sequence` as it is (since 1.16.0).
+  The recorder leaves out a key it has no name for, so a dump holds
+  no event the input routes would turn down. Should a key event
+  without a name occur all the same, its `key` is `null`, never a
+  placeholder name; a client drops such an event before reposting.
+  After a recording pause ends, the next mouse event is preceded by a
+  new cursor anchor.
   A recorded `mouse_move` has `x_rel`/`y_rel` and
   `host_x_abs`/`host_y_abs` (host window pixels at record time, for
   inspection; `input/sequence` ignores them). One recorded while the
@@ -694,6 +781,32 @@ Semantics that are part of the contract, not just the schemas:
   `POST /script/start` on a script that has finished, failed or been
   stopped runs it again without a reload, in a fresh Lua state: no
   globals or modified library tables carry over from the earlier run.
+  Such a start compiles the script again. A start that kept the
+  emulation thread busy for 5 ms or more is followed by a pause nine
+  times as long, 2 seconds at most, during which `script/start`
+  answers 429 with a `Retry-After` header (since 1.16.0).
+- What a script can do inside the sandbox (since 1.16.0):
+  only allowlisted functions of the base, string, table, math,
+  coroutine and utf8 libraries exist. There is no `load`, `loadfile`,
+  `dofile`, `require`, `getmetatable`, `setmetatable`, `rawget`,
+  `rawset`, `rawequal`, `rawlen`, `collectgarbage` or `string.dump`,
+  and no `os`, `io`, `debug` or `package`. `print` writes to the
+  script log, like `dosbox.log`. Library calls are charged against the
+  instruction limit by the work they do, and these raise a Lua error
+  above a per-call cap: 8 MiB of string arguments in one call
+  (`arguments too long`), a `string.rep` result or count of 2 MiB
+  (`string.rep: result too long`), 1024 `string.format` arguments,
+  2^24 matching steps for one `find`, `match`, `gsub` or `gmatch`
+  step (`pattern too complex for this subject`), 65536 elements for
+  `table.sort` and 4 MiB of strings when it sorts without a comparison
+  function, 262144 elements for `table.move`. One string or table part
+  over about 2 MiB is `not enough memory`. A tripped instruction or
+  wall-clock limit cannot be caught with `pcall`. When the script
+  ends, keys it still holds down with `dosbox.key` are released and an
+  overlay it showed with `dosbox.osd` without a duration is cleared.
+  The order `pairs()` walks string keys in differs from load to load
+  unless the load passed a `seed`, which fixes it along with
+  `math.random`.
 - `POST /script/load` is rate-limited to one accepted load per 2
   seconds: an attempt inside that window is rejected with 429 and a
   `Retry-After` header (whole seconds, rounded up) rather than queued
@@ -702,9 +815,11 @@ Semantics that are part of the contract, not just the schemas:
   going to 415/413/400 for another reason never burns the slot. Since
   1.16.0 a load the engine itself refuses with 400 (a compile error
   mostly) does not cost the full window either: the next load is
-  accepted 100 ms after the refused one was sent. A load that never
-  reached the emulation thread (bridge timeout, queue full) gives its
-  slot back entirely.
+  accepted 100 ms after the refused one was sent, or later when the
+  compile was slow: the pause is nine times the compile time, 2
+  seconds at most. A script that has not compiled after 250 ms is
+  refused with 400. A load that never reached the emulation thread
+  (bridge timeout, queue full) gives its slot back entirely.
   A debug log is named `lua-debug-<timestamp>-<name>.log`; when a file
   of that name exists already the engine puts an ordinal after the
   timestamp (`lua-debug-<timestamp>.2-<name>.log`). Clients should
@@ -720,8 +835,9 @@ Additive to 1.0 under the existing `debugger` feature flag (see above).
 An engine that does not have the debugger built in still serves these
 routes, so a client can distinguish "route exists but this build lacks
 the capability" from "route doesn't exist at all": every debug route
-returns HTTP 501 with `{"error": "<name>: debugger capability not
-built in this binary"}` when the flag is false.
+but `debug/disassemble` and `debug/backtrace`, which work on every
+build, returns HTTP 501 with `{"error": "<name>: debugger capability
+not built in this binary"}` when the flag is false.
 
 | Group | Routes | Notes |
 |---|---|---|
@@ -765,6 +881,12 @@ Semantics specific to this group:
   happens, and the client polls
   `debug/wait?since_stop_id=<resumed_from_stop_id>` for it.
   `status: "not_paused"` means there was nothing to step.
+  `debug/continue` and `debug/run_to` answer `status: "not_paused"`
+  the same way when the guest is not stopped.
+  A step is one instruction on every core (since 1.16.0): with a
+  dynamic core configured the instruction runs on the normal core, so
+  a step never takes the rest of a translated block with it. `count`
+  is 1..64, and a body that is not a JSON object is a 400.
 - A step burst (`count` > 1) always executes its first instruction.
   From the second on breakpoints are armed: reaching one ends the
   burst early, and that stop has reason `breakpoint` with the
@@ -775,7 +897,10 @@ Semantics specific to this group:
   `timeout_ms` elapses; `satisfied` says which. Without
   `since_stop_id` it returns the current stop at once when the
   debugger is paused and otherwise waits for the next one (since
-  1.16.0); it never returns a stop that is already over. Before
+  1.16.0); it never returns a stop that is already over. A
+  `since_stop_id` or `timeout_ms` that is not an integer in range is
+  a 400, and a fifth concurrent wait gets 429 `too_many_waiters`.
+  Before
   1.16.0 an omitted `since_stop_id` meant 0, so a running guest that
   had stopped at any earlier point got that old stop back
   immediately. A client that wants the stop after a resume passes
@@ -787,6 +912,29 @@ Semantics specific to this group:
   the debugger is paused every breakpoint is disarmed, so the list
   shows `active: false` for all of them until the next resume, and
   guest memory holds the original instruction bytes.
+- A breakpoint object has `unarmed_reason` (since 1.16.0): `null`
+  when it is armed, else one of four strings. `paused` is every
+  breakpoint at a stop. The other three belong to execute breakpoints
+  on an engine that arms them by patching a trap byte into guest
+  memory (dosbox-automation without the heavy debugger), where
+  `active` means the trap byte is in guest memory at that moment:
+  `page_not_present` (the page is unmapped or takes no write at the
+  guest's privilege level; arming is retried while the guest runs),
+  `read_only_memory` (the address is in ROM, the breakpoint cannot
+  fire on this build; reported while paused too) and `overwritten`
+  (the guest wrote over the trap byte). An overwritten trap is not
+  put back continuously, since the memory may hold data by then; it
+  is armed again when DOS loads a program and at the next resume from
+  a stop.
+- A stop's `reason` is `paused`, `breakpoint`, `step`, or since 1.16.0
+  `irq_handler`. A hardware interrupt that is pending when the guest
+  stops is still serviced, on the side and without a new stop, so the
+  guest's clock and keyboard keep working. A handler that does not
+  return within its budget (dosbox-automation: 2,000,000 cycles or
+  50 ms) leaves the guest stopped inside it, published as a new stop
+  with reason `irq_handler`; no further interrupt is serviced at that
+  stop. On a trap-byte engine a pending interrupt at a stop in ROM is
+  not serviced until the resume.
 - `debug/run_to`, `debug/step_over` and `debug/step_out` each plant a
   one-shot breakpoint. It is not listed by `debug/breakpoints` GET and
   is removed at the next stop of any kind (another breakpoint, a
@@ -794,6 +942,11 @@ Semantics specific to this group:
   `debug/step_out` answers `status: "no_confident_caller_frame"` and
   plants nothing when the backtrace does not resolve the caller with
   high confidence.
+  A trap-byte engine cannot plant a breakpoint in ROM (since 1.16.0):
+  `debug/run_to` with a ROM target is a 400 while the guest is
+  stopped, `debug/step_over` falls back to a single step when the
+  instruction behind the call is in ROM, and `debug/step_out` answers
+  `no_confident_caller_frame` when the return address is.
 - At most 256 breakpoints and 256 watches exist (since 1.16.0).
   `debug/breakpoints` POST answers 409 with `error_code`
   `breakpoint_limit` at the cap, and `breakpoint_conflict` when a
@@ -812,6 +965,14 @@ Semantics specific to this group:
   wraps inside the 64K of the segment, and `text` prints the same
   wrapped address that `target` carries (since 1.16.0; `text` used to
   show the unwrapped sum).
+- `debug/call` (feature: debug_call) answers 400 for `memory[].data`
+  that is not valid base64 (since 1.16.0). A routine that ends up
+  waiting inside an engine-side DOS or BIOS handler (a line of
+  keyboard input, anything that idles until a key or a tick arrives)
+  does not hang the request: the call ends within `max_cycles` and
+  `timeout_ms`, the case reports `returned: false` with an `error`,
+  and its `unrestored` list names the handler that was abandoned
+  halfway (since 1.16.0).
 - Breakpoint `index` (returned by GET and by a successful POST) is the
   breakpoint's position in the engine's list, not a stable identifier.
   It shifts whenever any breakpoint is added or removed. Clients must
@@ -823,14 +984,23 @@ Semantics specific to this group:
   either to match any value at that position -- e.g. `{"type":
   "interrupt", "int": 33, "ah": 61}` breaks on every DOS AH=0x3D file
   open, regardless of AL).
-- Breakpoints of any kind require the engine to be running an
-  interpreted CPU core (`core = normal` or `core = full`). Under the
-  default `core = auto`, real-mode programs typically run on the
-  dynamic recompiler, which has no breakpoint hooks: adding a
-  breakpoint and continuing both report success, but it silently never
-  fires. This is an engine-side limitation, not a protocol one, but
-  clients should surface it -- e.g. warn when `debug/breakpoints` is
-  used while the engine's configured core is not `normal`/`full`.
+- Whether an execute breakpoint fires on any instruction it is set on
+  depends on the build and the core, and the engine says so:
+  `capabilities.debugger.limits.exact_execute_breakpoints` in
+  `dosbox/info` (since 1.16.0; present when the debugger is built).
+  For dosbox-automation it is true on every build without the heavy
+  debugger, whose trap byte every core runs into, and on a heavy
+  build with an interpreting core. It is false on a heavy build
+  running the dynamic core, which checks breakpoints only between
+  translated blocks: the capability's state is then `degraded`, an
+  execute breakpoint on an instruction inside a block does not fire,
+  and a memory breakpoint is reported when the block ends. Interrupt
+  breakpoints and single steps are exact everywhere. This is an
+  engine-side limitation, not a protocol one, but clients should
+  surface it -- e.g. warn when `debug/breakpoints` is used while the
+  flag is false, and suggest `core = normal`. An engine older than
+  1.16.0 does not send the flag; there a breakpoint under the dynamic
+  core may never fire.
 - `debug/breakpoints` POST rejects (400) an execute or memory
   breakpoint's `segment`/`offset` -- and a memory-kind `condition`'s own
   `segment`/`offset` -- when the address it resolves to runs past 4 GiB
@@ -1155,7 +1325,9 @@ changed and the version it produces.
   `DELETE /input/replay` gains `released`; `mouse_move` events take
   `x_norm`/`y_norm` and recordings emit them, plus a cursor anchor
   event; `capture/video/status` can report `last_stop_reason`
-  `size_limit`. Listed here for the first time, though
+  `size_limit`; `dos/internals` reports `memoryMap[].type` as the
+  string `"M"` or `"Z"` where it sent the integer 77 or 90, so a
+  client reads both. Listed here for the first time, though
   the reference engine has served them for a while: `debug/step_over`,
   `debug/run_to`, `debug/step_out`, `debug/wait`, `debug/watches`,
   `debug/disassemble`, `debug/backtrace`, `drive/mount` and
@@ -1205,8 +1377,9 @@ changed and the version it produces.
   - `DELETE /memory/freeze` clears everything only for an empty body
     or `{}`; a body with any other key is a 400 where it used to clear
     all freezes.
-  - `input/sequence` rejects a key event without a string `key` and
-    mouse deltas outside -32767..32767; frame numbers count from the
+  - `input/sequence` rejects a key event without a string `key`, the
+    key name `KBD_NONE` (400, where it was accepted and pressed
+    nothing) and mouse deltas outside -32767..32767; frame numbers count from the
     first frame after arming; a cancelled or aborted chain releases
     what it still held down; the stall threshold runs in emulated
     time. `frame` on only some events is a 400. `host_x_abs`/
@@ -1225,8 +1398,11 @@ changed and the version it produces.
     keyboard buffer. `debug/disassemble` prints the wrapped target of
     a 16-bit branch in `text`. Integers of 2^63 and above are a 400 on
     the debugger routes.
-  - `wait` needs the scope of its condition on top of read, and a
-    batch with a `mem_cas` needs read, when token scopes are set.
+  - `wait` needs the scope of its condition on top of read, a batch
+    with a `mem_cas` needs read, and `PUT /memory` with `If-Match`
+    needs read on top of write, when token scopes are set. A token
+    without read still gets 403 `insufficient_scope` from
+    `dosbox/info`, never 401, so a client can attach on `hello`.
   - `video/frame` rejects an unknown `format` (`jpg` included) with
     400; ETags are per representation and never equal `frame_hash` or
     `text_hash`; `frame_hash` covers the palette; `video/text` rows
@@ -1246,5 +1422,43 @@ changed and the version it produces.
     cross-site `Sec-Fetch-Site`, are refused with 403 whether or not
     a token is required. A client that sends neither header (the
     bridge does not) sees no difference.
+  - `PUT /memory` and a batch `mem_write` through a segment register
+    name need read as well. `cpu/register` answers 400
+    `unknown_register` for a name it does not write, `eip` and
+    `flags` included.
+  - `input/sequence` takes `frame` only as a JSON integer and
+    `t`/`delay_ms` only as JSON numbers. An empty sequence and
+    untypeable `input/type` text leave `input/replay/status` alone.
+    A dump never names the no-key placeholder; a key without a name
+    would be `null`.
+  - `wait` reads its numbers under the integer rule, and `value` must
+    fit `width`.
+  - `mount/directories?path=` with an empty value is a 403, not the
+    bases view. `drive/mount` limits the resolved directory to 431
+    bytes, reports MOUNT's default disk size and free space, and
+    gives A: and B: the floppy media byte.
+  - Error responses of `video/frame` carry no `ETag`. Starting a
+    capture resets `capture/video/status`.
+  - `script/start` can answer 429 with `Retry-After`. A compile that
+    takes over 250 ms is a 400, and the pause after a failed load
+    grows with the compile time, up to 2 seconds. Scripts see only
+    allowlisted library functions, library calls have per-call caps,
+    `print` goes to the script log, held keys and untimed overlays
+    end with the script, and `pairs()` order varies unless the load
+    has a seed.
+  - Breakpoint objects gain `unarmed_reason`, stops the reason
+    `irq_handler`, and `capabilities.debugger.limits` the flag
+    `exact_execute_breakpoints`; a heavy-debugger build on a dynamic
+    core reports the debugger as `degraded`. A step is one
+    instruction on every core. `debug/run_to` is a 400 for a ROM
+    target on a build that arms by patching, and `debug/step_over`
+    falls back to a single step there. A memory write over an armed
+    execute breakpoint keeps it armed. `debug/call` answers 400 for
+    bad base64 in `memory[].data`, and a call left waiting in a DOS
+    or BIOS handler ends within its budget with an `unrestored`
+    entry naming the handler.
+  - A connection gets 30 seconds of socket wait in total to deliver
+    one request and 60 seconds to take one response, then it is
+    closed. At shutdown connections still open after 500 ms are cut.
   `dosbox/info` and `hello` report the engine version as `0.84-vc1`
   followed by the build hash.

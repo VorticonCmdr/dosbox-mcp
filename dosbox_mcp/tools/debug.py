@@ -4,9 +4,16 @@
 
 import json
 
+from ..connection import to_error_result
 
 _DEBUG_CALL_DEFAULT_TIMEOUT_MS = 10000
 _DEBUG_CALL_MAX_TIMEOUT_MS = 60000
+# MaxCallRangeBytes (src/webserver/private/debug_call.h).
+_DEBUG_CALL_MAX_DIFF_BYTES = 16 * 1024 * 1024
+# The engine reads ids as int64: 2^63 and above is a 400.
+_MAX_ENGINE_INT = 2**63 - 1
+# DebugAddWatchCommand::Post counts bytes of the UTF-8 name.
+_MAX_WATCH_NAME_BYTES = 15
 
 _DEBUG_CALL_REGISTERS = {
     "type": "object",
@@ -96,8 +103,13 @@ _DEBUG_CALL_SCHEMA = {
             "description": "Per case (default 50000000).",
         },
         "max_diff_bytes": {
-            "type": "integer", "minimum": 1,
-            "description": "Per range and case (default 1 MiB); longer diffs set truncated.",
+            "type": "integer", "minimum": 0,
+            "maximum": _DEBUG_CALL_MAX_DIFF_BYTES,
+            "description": (
+                "Per range and case (default 1 MiB, at most 16 MiB); "
+                "longer diffs set truncated. 0 returns changed_bytes "
+                "without any diff data."
+            ),
         },
         "timeout_ms": {
             "type": "integer", "minimum": 1, "maximum": _DEBUG_CALL_MAX_TIMEOUT_MS,
@@ -215,7 +227,10 @@ def register(server, client, add_tool, feature=None, annotate=None):
             "after it and resuming. Like debug_continue, the actual stop "
             "happens arbitrarily later (poll debug_wait with the returned "
             "resumed_from_stop_id) - stepped_over:true means that's what "
-            "happened. If the current instruction isn't one of those kinds "
+            "happened. If the current instruction isn't one of those kinds, "
+            "or the instruction behind it is in ROM on a build without the "
+            "heavy debugger (no breakpoint can be planted there, so the "
+            "step goes into the call), "
             "it falls back to a plain step instead: stepped_over:false, and "
             "stop has the new record like debug_step's (status 'pending' "
             "without a stop if it was not published within 2 s - then use "
@@ -243,7 +258,8 @@ def register(server, client, add_tool, feature=None, annotate=None):
             "else first, call debug_run_to again. status is 'not_paused' "
             "if nothing was paused. Refused (400) when segment:offset "
             "wraps past 4 GiB or, with paging off, lies outside emulated "
-            "memory."
+            "memory, and on a build without the heavy debugger when the "
+            "target is in ROM, where no breakpoint can be placed."
         ),
         risk="mutate_guest",
         title="Run To Address",
@@ -260,8 +276,11 @@ def register(server, client, add_tool, feature=None, annotate=None):
                 "offset": {
                     "type": "integer",
                     "minimum": 0,
-                    "maximum": 0xFFFF,
-                    "description": "Target offset.",
+                    "maximum": 0xFFFFFFFF,
+                    "description": (
+                        "Target offset (0..0xFFFFFFFF; 32-bit for "
+                        "protected-mode code)."
+                    ),
                 },
             },
             "required": ["segment", "offset"],
@@ -301,7 +320,8 @@ def register(server, client, add_tool, feature=None, annotate=None):
         name="debug_wait",
         description=(
             "Block until the debugger stops again (a breakpoint hit, "
-            "another pause, or a step), or timeout_ms elapses - one call "
+            "another pause, a step, or an interrupt handler that overran "
+            "while paused), or timeout_ms elapses - one call "
             "instead of polling debug_status. Pass since_stop_id from a "
             "prior debug_status/debug_pause/debug_step/debug_continue "
             "response (continue's, step's, step_over's, run_to's and "
@@ -315,7 +335,10 @@ def register(server, client, add_tool, feature=None, annotate=None):
             "both.) Returns {satisfied, "
             "debugging, stop_id, reason, registers, linear_eip, "
             "protected_mode, core, breakpoint, code_bytes}: reason is "
-            "'paused', 'breakpoint', 'step', or 'never_stopped' (the "
+            "'paused', 'breakpoint', 'step', 'irq_handler' (a hardware "
+            "interrupt serviced during a pause did not return within its "
+            "budget, and the guest is now stopped inside that handler) or "
+            "'never_stopped' (the "
             "debugger hasn't paused even once since the engine started); "
             "code_bytes is 16 base64 bytes at CS:EIP. satisfied is false "
             "on a genuine timeout - stop_id and the rest still describe "
@@ -364,7 +387,12 @@ def register(server, client, add_tool, feature=None, annotate=None):
             "needed. One added while paused comes back active:false and "
             "arms on the next resume (debug_continue, debug_run_to, ...): "
             "breakpoints are disarmed for as long as the debugger is "
-            "paused. At most 256 breakpoints exist; one more is refused "
+            "paused. unarmed_reason says why a breakpoint is not armed "
+            "(null when it is): 'paused', or for an execute breakpoint "
+            "on a build without the heavy debugger 'page_not_present' "
+            "(retried while the guest runs), 'read_only_memory' (in "
+            "ROM, cannot fire on this build) or 'overwritten' (see "
+            "debug_breakpoint_list). At most 256 breakpoints exist; one more is refused "
             "(409, error_code breakpoint_limit). segment:offset is "
             "resolved the way the debugger resolves it and refused (400), "
             "in every CPU mode, when it wraps past 4 GiB or, with paging "
@@ -426,8 +454,11 @@ def register(server, client, add_tool, feature=None, annotate=None):
                 "offset": {
                     "type": "integer",
                     "minimum": 0,
-                    "maximum": 0xFFFF,
-                    "description": "Offset for 'execute'/'memory' breakpoints.",
+                    "maximum": 0xFFFFFFFF,
+                    "description": (
+                        "Offset for 'execute'/'memory' breakpoints "
+                        "(0..0xFFFFFFFF; 32-bit for protected-mode code)."
+                    ),
                 },
                 "int": {
                     "type": "integer",
@@ -459,6 +490,7 @@ def register(server, client, add_tool, feature=None, annotate=None):
                 "ignore_count": {
                     "type": "integer",
                     "minimum": 0,
+                    "maximum": 0x7FFFFFFF,
                     "description": "Skip this many genuine hits before actually stopping (default 0). Cannot combine with once=true.",
                 },
                 "condition": {
@@ -490,8 +522,11 @@ def register(server, client, add_tool, feature=None, annotate=None):
                         "offset": {
                             "type": "integer",
                             "minimum": 0,
-                            "maximum": 0xFFFF,
-                            "description": "Offset for a memory-operand condition.",
+                            "maximum": 0xFFFFFFFF,
+                            "description": (
+                                "Offset for a memory-operand condition "
+                                "(0..0xFFFFFFFF)."
+                            ),
                         },
                         "width": {
                             "type": "integer",
@@ -505,7 +540,12 @@ def register(server, client, add_tool, feature=None, annotate=None):
                         },
                         "value": {
                             "type": "integer",
-                            "description": "Value to compare the register/memory operand against.",
+                            "minimum": 0,
+                            "maximum": 0xFFFFFFFF,
+                            "description": (
+                                "Value to compare the register/memory "
+                                "operand against (0..0xFFFFFFFF)."
+                            ),
                         },
                     },
                     "required": ["op", "value"],
@@ -528,9 +568,17 @@ def register(server, client, add_tool, feature=None, annotate=None):
             "ones skipped by 'ignore_count' or a false 'condition' - it does "
             "not mean the emulator actually stopped that many times. "
             "'active' is whether the breakpoint is armed right now, not "
-            "whether it has hit: true while the guest runs, false for "
-            "every breakpoint while the debugger is paused (they arm "
-            "again on resume). The one-shot breakpoint of debug_run_to/"
+            "whether it has hit: false for every breakpoint while the "
+            "debugger is paused (they arm again on resume), and normally "
+            "true while the guest runs. 'unarmed_reason' is null when "
+            "armed and otherwise says why not: 'paused'; or, for an "
+            "execute breakpoint on a build without the heavy debugger "
+            "(where it is a 0xCC byte in guest memory), "
+            "'page_not_present' (page unmapped, retried while the guest "
+            "runs), 'read_only_memory' (in ROM, cannot fire) or "
+            "'overwritten' (the guest wrote over the trap byte; it is "
+            "armed again when DOS loads a program or at the next "
+            "resume, not continuously). The one-shot breakpoint of debug_run_to/"
             "debug_step_over/debug_step_out is not listed."
         ),
         risk="read",
@@ -556,11 +604,14 @@ def register(server, client, add_tool, feature=None, annotate=None):
             "properties": {
                 "id": {
                     "type": "integer",
+                    "minimum": 0,
+                    "maximum": _MAX_ENGINE_INT,
                     "description": "Stable id to remove (see debug_breakpoint_list). Mutually exclusive with 'index'.",
                 },
                 "index": {
                     "type": "integer",
                     "minimum": 0,
+                    "maximum": 0xFFFFFFFF,
                     "description": "Current list position to remove. Mutually exclusive with 'id'.",
                 },
             },
@@ -576,7 +627,7 @@ def register(server, client, add_tool, feature=None, annotate=None):
             "and its live 16-bit value is read fresh (from guest memory, "
             "not a cached copy) every time debug_watch_list is called - "
             "the same IV/watch-panel concept the interactive debugger UI "
-            "has, exposed for automation. name is capped at 15 characters. "
+            "has, exposed for automation. name is 1 to 15 bytes long. "
             "At most 256 watches exist and an address can be watched only "
             "once: 409 with error_code watch_limit or watch_exists "
             "otherwise. segment:offset is validated like a breakpoint "
@@ -591,8 +642,12 @@ def register(server, client, add_tool, feature=None, annotate=None):
             "properties": {
                 "name": {
                     "type": "string",
-                    "maxLength": 15,
-                    "description": "Label for this watch (max 15 characters).",
+                    "minLength": 1,
+                    "maxLength": _MAX_WATCH_NAME_BYTES,
+                    "description": (
+                        "Label for this watch (1-15 bytes; plain ASCII "
+                        "keeps characters and bytes the same)."
+                    ),
                 },
                 "segment": {
                     "type": "integer",
@@ -603,8 +658,8 @@ def register(server, client, add_tool, feature=None, annotate=None):
                 "offset": {
                     "type": "integer",
                     "minimum": 0,
-                    "maximum": 0xFFFF,
-                    "description": "Offset.",
+                    "maximum": 0xFFFFFFFF,
+                    "description": "Offset (0..0xFFFFFFFF).",
                 },
             },
             "required": ["name", "segment", "offset"],
@@ -645,6 +700,8 @@ def register(server, client, add_tool, feature=None, annotate=None):
             "properties": {
                 "address": {
                     "type": "integer",
+                    "minimum": 0,
+                    "maximum": 0xFFFFFFFF,
                     "description": "Flat address of the watch to remove (see debug_watch_list). Omit to clear all.",
                 },
             },
@@ -696,8 +753,8 @@ def register(server, client, add_tool, feature=None, annotate=None):
                 "offset": {
                     "type": "integer",
                     "minimum": 0,
-                    "maximum": 0xFFFF,
-                    "description": "Offset.",
+                    "maximum": 0xFFFFFFFF,
+                    "description": "Offset (0..0xFFFFFFFF).",
                 },
                 "count": {
                     "type": "integer",
@@ -794,7 +851,10 @@ def register(server, client, add_tool, feature=None, annotate=None):
             "(only GET /api/v1/status still answers, with busy:true); "
             "max_cycles and timeout_ms bound it. A near16 return stub "
             "(stub_offset) has to lie in ordinary RAM: video memory, an "
-            "EMS page or the HMA with A20 off is refused (400). Needs a "
+            "EMS page or the HMA with A20 off is refused (400). A routine "
+            "left waiting inside a DOS or BIOS handler (keyboard input, "
+            "say) still ends within its budget: returned is false and "
+            "unrestored names the abandoned handler. Needs a "
             "debugger build (feature debug_call); limits are in "
             "dosbox_status(detail:true).info.capabilities.debug_call."
         ),
@@ -928,6 +988,13 @@ def _breakpoint_delete(client, args):
 
 def _watch_add(client, args):
     import mcp.types as types
+    # The schema's maxLength counts characters, the engine bytes.
+    name_bytes = len(args["name"].encode("utf-8"))
+    if not 1 <= name_bytes <= _MAX_WATCH_NAME_BYTES:
+        return to_error_result(
+            f"name must be 1..{_MAX_WATCH_NAME_BYTES} bytes of UTF-8, "
+            f"got {name_bytes}",
+            tool="debug_watch_add", code="invalid_argument")
     result = client.post("/api/v1/debug/watches", json=args)
     return [types.TextContent(type="text", text=json.dumps(result))]
 

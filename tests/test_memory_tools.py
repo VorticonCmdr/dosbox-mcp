@@ -678,7 +678,21 @@ def test_mem_free_reports_ok_on_the_engines_empty_success_body():
     client = _FakeClient(b"")
     result = _mem_free(client, {"addr": 1048576})
     body = json.loads(result[0].text)
-    assert body == {"status": "ok"}
+    # The description promises {status, addr}: the address comes from
+    # the request when the engine sent no body.
+    assert body == {"status": "ok", "addr": 1048576}
+
+
+def test_mem_free_fills_in_addr_when_a_json_answer_lacks_it():
+    client = _FakeClient({"status": "ok"})
+    result = _mem_free(client, {"addr": 4096})
+    assert json.loads(result[0].text) == {"status": "ok", "addr": 4096}
+
+
+def test_mem_free_keeps_the_addr_the_engine_reports():
+    client = _FakeClient({"status": "ok", "addr": 4112})
+    result = _mem_free(client, {"addr": 4096})
+    assert json.loads(result[0].text) == {"status": "ok", "addr": 4112}
 
 
 def test_mem_free_returns_the_engines_json_body_when_there_is_one():
@@ -848,3 +862,33 @@ def test_dos_xms_status_gets_the_xms_route_and_passes_the_response_through():
     assert client.last_method == "get"
     assert client.last_path == "/api/v1/dos/xms"
     assert json.loads(result[0].text) == response
+
+
+@pytest.mark.parametrize("sent, expected", [
+    (77, "M"), (90, "Z"), ("M", "M"), ("Z", "Z"),
+])
+def test_dos_memory_map_reports_the_mcb_type_as_a_letter(sent, expected):
+    # Engines sent the signature byte as a number before they sent the
+    # letter; the tool answers the same for both.
+    block = _mcb_block(0x1000)
+    block["type"] = sent
+    client = _FakeClient({"memoryMap": [block]})
+    body = json.loads(_dos_memory_map(client, {})[0].text)
+    assert body["blocks"][0]["type"] == expected
+
+
+@pytest.mark.parametrize("sent", [0, 255, "?", None, True])
+def test_dos_memory_map_leaves_an_unknown_mcb_type_alone(sent):
+    block = _mcb_block(0x1000)
+    block["type"] = sent
+    client = _FakeClient({"memoryMap": [block]})
+    body = json.loads(_dos_memory_map(client, {})[0].text)
+    assert body["blocks"][0]["type"] == sent
+
+
+def test_dos_memory_map_survives_a_block_without_a_type():
+    block = _mcb_block(0x1000)
+    del block["type"]
+    client = _FakeClient({"memoryMap": [block]})
+    body = json.loads(_dos_memory_map(client, {})[0].text)
+    assert "type" not in body["blocks"][0]
