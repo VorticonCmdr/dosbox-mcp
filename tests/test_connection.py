@@ -1025,6 +1025,76 @@ class TestDosboxErrorThroughGuard:
         assert result.isError
         assert "retry" in result.content[0].text.lower()
 
+    @pytest.mark.parametrize("code, expected", [
+        ("page_not_present", "has not mapped"),
+        ("shutting_down", "bridge_start"),
+        ("forbidden_origin", "Origin"),
+        ("forbidden_fetch_site", "Sec-Fetch-Site"),
+        ("forbidden_host", "127.0.0.1"),
+        ("breakpoint_limit", "debug_breakpoint_delete"),
+        ("breakpoint_conflict", "debug_breakpoint_list"),
+        ("watch_limit", "debug_watch_delete"),
+        ("watch_exists", "debug_watch_list"),
+        ("mcb_chain_corrupt", "dos_memory_map"),
+        ("umb_unavailable", "CONV"),
+        ("owner_changed", "mem_allocations"),
+        ("virtual_drive", "drive_list"),
+        ("unmount_refused", "drive_list"),
+        ("unsupported_image_type", "CD-ROM"),
+        ("unknown_geometry", "boot signature"),
+        ("selector_rejected", "cpu_read_registers"),
+        ("cs_write_unsupported", "debug_run_to"),
+        ("path_too_long", "511"),
+        ("outside_whitelist", "mount_status"),
+        ("invalid_drive_letter", "single letter"),
+        ("insufficient_scope", "webserver_token_scopes"),
+    ])
+    def test_guard_adds_a_hint_for_a_known_error_code(self, code, expected):
+        conn = _make_conn(token=TOKEN, features={})
+
+        def handler(args):
+            raise DosboxError(409, code, "engine message")
+
+        result = guard(conn, handler)({})
+        assert result.isError
+        text = result.content[0].text
+        assert text.startswith("engine message. ")
+        assert expected in text
+
+    def test_guard_adds_no_hint_for_a_code_it_does_not_know(self):
+        conn = _make_conn(token=TOKEN, features={})
+
+        def handler(args):
+            raise DosboxError(400, "some_future_code", "engine message")
+
+        result = guard(conn, handler)({})
+        assert result.content[0].text == "engine message"
+
+    def test_a_retryable_code_with_its_own_hint_gets_that_hint(self):
+        conn = _make_conn(token=TOKEN, features={})
+
+        def handler(args):
+            raise DosboxError(503, "event_queue_full",
+                              "Replay not started, the PIC event queue is full",
+                              retryable=True)
+
+        text = guard(conn, handler)({}).content[0].text
+        assert "Nothing was sent" in text
+        assert "may be transient" not in text
+
+    def test_retry_after_is_followed_by_the_hint_for_a_known_code(self):
+        conn = _make_conn(token=TOKEN, features={})
+
+        def handler(args):
+            raise DosboxError(429, "too_many_waiters",
+                              "Too many concurrent /api/v1/wait requests (max 4)",
+                              retryable=True, retry_after="1")
+
+        text = guard(conn, handler, tool_name="wait_for")({}).content[0].text
+        assert "Retry after 1s." in text
+        assert "Four waits are blocked already" in text
+        assert "may be transient" not in text
+
     def test_guard_quotes_retry_after_for_a_429(self):
         conn = _make_conn(token=TOKEN, features={})
 

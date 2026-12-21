@@ -110,7 +110,8 @@ what the attached engine build supports:
 - **Input** — `input_key`, `input_sequence`, `input_type`, `replay_status`, `replay_cancel`,
   `record_start`/`pause`/`stop`, `record_status`, `recordings_list`, `recording_delete`,
   `mouse_position`, `mouse_set_position`: drive the keyboard and mouse, with deterministic
-  recording and replay.
+  recording and replay. A recording's events can be passed back to `input_sequence` as they are,
+  `replay_status` lists keys and buttons still held, and `replay_cancel` releases them.
 - **Memory** — `mem_read`, `mem_write`, `mem_search`, `mem_scan`, `dos_memory_map`,
   `dos_ems_status`, `dos_xms_status`, `mem_snapshot`, `mem_diff`, `mem_alloc`, `mem_free`,
   `mem_allocations`: read/write guest memory, walk DOS/EMS/XMS internals, and hunt down a moving
@@ -137,7 +138,9 @@ what the attached engine build supports:
   run sandboxed Lua inside the emulator for logic that shouldn't need a round-trip per step.
 - **Media & drives** — `video_capture_start`/`stop`, `video_capture_status`, `drive_list`,
   `mount_status`, `mount_images`, `drive_swap`, `drive_mount`, `mount_lock`: video recording,
-  multi-disk swaps, and mounting a host directory as a drive letter.
+  multi-disk swaps, and mounting a host directory as a drive letter. Paths outside the configured
+  roots are refused with `outside_whitelist` whether they exist or not; pass canonical paths, a
+  symlinked alias of a root counts as outside.
 - **Batch & wait** — `batch_execute` (up to 64 memory/register/port/freeze ops in one atomic
   pass), `wait_for` (block on text appearing, a screen change, elapsed frames, a finished replay,
   a memory condition, a debugger stop, a finished script, or a program change — one call instead

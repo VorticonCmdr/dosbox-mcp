@@ -212,3 +212,30 @@ def test_schema_rejects_a_cpu_read_with_extra_fields():
     # additionalProperties:False must reject anything else.
     with pytest.raises(jsonschema.ValidationError):
         jsonschema.validate({"ops": [{"op": "cpu_read", "value": 1}]}, _schema())
+
+
+# The engine takes a value only if it fits the op's width, and never a
+# negative one (protocol 1.16); the schema keeps the obvious cases from
+# going out at all. Fitting the exact width is left to the engine.
+
+
+@pytest.mark.parametrize(
+    "op",
+    [
+        {"op": "port_write", "port": 0x60, "value": -1},
+        {"op": "port_write", "port": 0x60, "value": 0x10000},
+        {"op": "freeze_set", "address": 100, "value": -1},
+        {"op": "freeze_set", "address": 100, "value": 0x100000000},
+        {"op": "cpu_write", "register": "eax", "value": -1},
+    ],
+)
+def test_schema_rejects_a_value_no_width_could_hold(op):
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate({"ops": [op]}, _schema())
+
+
+def test_schema_accepts_the_largest_values():
+    jsonschema.validate({"ops": [
+        {"op": "port_write", "port": 0x60, "value": 0xFFFF, "width": 2},
+        {"op": "freeze_set", "address": 100, "value": 0xFFFFFFFF, "width": 4},
+    ]}, _schema())

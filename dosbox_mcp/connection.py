@@ -494,17 +494,103 @@ class EngineRestarted(Exception):
         self.new_instance_id = new_instance_id
 
 
+# error_code -> what to do about it, for codes whose engine message
+# says what went wrong but not which tool gets the agent out of it.
+_CODE_HINTS = {
+    "unauthorized":
+        "The token may be stale; bridge_connect will re-attach with a fresh one.",
+    "not_connected":
+        "Call bridge_status to check reachability, or bridge_start to spawn an instance.",
+    "page_not_present":
+        "The guest has paging on and has not mapped that range; nothing "
+        "was read or written. Use an address the guest has mapped, or "
+        "try again once it has touched the page.",
+    "shutting_down":
+        "The emulator is exiting. Check bridge_status, then bridge_start "
+        "for a new instance.",
+    "forbidden_host":
+        "The engine did not accept the request's Host header. Point the "
+        "bridge at 127.0.0.1 or localhost, without a proxy in between.",
+    "forbidden_origin":
+        "The engine refuses requests that carry a foreign Origin header. "
+        "The bridge sends none, so something between it and the engine "
+        "adds one - connect to the engine directly.",
+    "forbidden_fetch_site":
+        "The engine refuses cross-site browser requests. The bridge "
+        "sends no Sec-Fetch-Site header, so something between it and "
+        "the engine adds one - connect to the engine directly.",
+    "breakpoint_limit":
+        "Remove some with debug_breakpoint_delete (debug_breakpoint_list "
+        "shows them).",
+    "breakpoint_conflict":
+        "debug_breakpoint_list shows the breakpoint already at that "
+        "address; delete it with debug_breakpoint_delete first.",
+    "watch_limit":
+        "Remove some with debug_watch_delete (debug_watch_list shows them).",
+    "watch_exists":
+        "debug_watch_list shows it; debug_watch_delete it first to rename it.",
+    "mcb_chain_corrupt":
+        "dos_memory_map shows where the chain stops. Nothing was "
+        "allocated; the guest has to repair or restart before CONV/UMA "
+        "allocations work again.",
+    "umb_unavailable":
+        "Use area CONV or XMS instead.",
+    "owner_changed":
+        "The guest changed or freed that block itself; it is off the "
+        "mem_allocations list now and needs no mem_free.",
+    "virtual_drive":
+        "Pick another drive letter; drive_list shows which are free.",
+    "unmount_refused":
+        "drive_list shows what is mounted there. Use another letter.",
+    "unsupported_image_type":
+        "drive_swap takes floppy and hard disk images only, not CD-ROM "
+        "images.",
+    "unknown_geometry":
+        "The image needs a boot signature in its first sector and a "
+        "size that is a whole number of cylinders (16 heads, 63 sectors "
+        "per track).",
+    "selector_rejected":
+        "The register is unchanged. In protected mode a segment "
+        "register only takes a selector the guest's own MOV could "
+        "load; cpu_read_registers shows the selectors in use now.",
+    "cs_write_unsupported":
+        "CS cannot be written while the guest is in protected mode. "
+        "To run code elsewhere use debug_run_to or debug_call.",
+    "path_too_long":
+        "Mount a directory with a shorter resolved path (at most 511 "
+        "bytes), for example a parent closer to the root of an allowed "
+        "base; mount_status lists the bases.",
+    "outside_whitelist":
+        "mount_status lists the allowed roots. Pass a canonical path "
+        "under one of them: a symlinked alias of a root does not count.",
+    "invalid_drive_letter":
+        "'drive' is a single letter A-Z, optionally followed by a colon.",
+    "event_queue_full":
+        "Nothing was sent and nothing is held. The emulator's event "
+        "queue drains by itself; send the same call again shortly.",
+    "too_many_waiters":
+        "Four waits are blocked already. Let one of them return (or "
+        "time out) before starting another.",
+    "insufficient_scope":
+        "The engine's webserver_token_scopes setting does not grant "
+        "this call. wait_for also needs the scope of what it waits on "
+        "(media for text/screen_change, input for replay_done, debug "
+        "for stopped, script for script_done), and batch_execute needs "
+        "read for any op that returns data. Only the operator can "
+        "change the setting.",
+}
+
+
 def _hint_for(code: str | None, retryable: bool) -> str | None:
     """A short, actionable suggestion for the agent - only for cases
     where the message text alone does not already make the remedy
     obvious (a retryable engine message like bridge_timeout's already
     says "the emulator may be paused" itself)."""
+    hint = _CODE_HINTS.get(code)
+    if hint:
+        return hint
     if retryable:
         return "This may be transient - the same call can succeed on retry."
-    if code == "unauthorized":
-        return "The token may be stale; bridge_connect will re-attach with a fresh one."
-    if code == "not_connected":
-        return "Call bridge_status to check reachability, or bridge_start to spawn an instance."
     return None
 
 
@@ -530,9 +616,17 @@ def to_error_result(message: str, *, tool: str | None = None,
         # replaces rather than joins it: "may be transient" is a much
         # weaker signal than an exact wait time from the server itself.
         text = f"{text} Retry after {retry_after}s."
+        # The wait time says when, a hint for the code says what else
+        # has to happen first.
+        hint = _CODE_HINTS.get(code)
+        if hint:
+            text = f"{text} {hint}"
     else:
         hint = _hint_for(code, retryable)
         if hint:
+            # Engine messages come with and without a full stop.
+            if text and text[-1] not in ".!?":
+                text += "."
             text = f"{text} {hint}"
     return types.CallToolResult(
         content=[types.TextContent(type="text", text=text)],

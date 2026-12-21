@@ -55,6 +55,26 @@ def _mode_allows(mode: str, risk: str, interact_ok: bool) -> bool:
     return False
 
 
+def _integral_floats_to_ints(value):
+    """Turn 5.0 into 5, anywhere in a tool's arguments.
+
+    JSON Schema's "integer" also matches a float with a zero fractional
+    part, so input validation lets 5.0 through, and json.dumps would
+    send it on as 5.0. Engines from protocol 1.16 on take JSON integers
+    only in request bodies and answer 400 to that; older ones cast it.
+    Path and query parameters built with str() had the same problem
+    ("16.0"). Fields that really take a fraction lose nothing: 30.0 and
+    30 are the same number to the engine. inf and nan are left alone
+    (is_integer() is false for both), bool is not a float."""
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    if isinstance(value, dict):
+        return {k: _integral_floats_to_ints(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_integral_floats_to_ints(v) for v in value]
+    return value
+
+
 def _make_attach(conn):
     """The spawn-identity check for bridge_start: authenticate against
     the child with the token from the config dir the manager created.
@@ -181,7 +201,8 @@ def build_server(conn, mode: str = "full", manager=None):
         # locking around its own reconnect state, so abandoning a thread
         # mid-request while a cancelled caller moves on risks a detach()/
         # _try_connect() still running unobserved against shared state.
-        return await anyio.to_thread.run_sync(handler, arguments or {})
+        return await anyio.to_thread.run_sync(
+            handler, _integral_floats_to_ints(arguments or {}))
 
     def _registered_tool_names():
         return set(registry.keys())

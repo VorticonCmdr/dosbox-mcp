@@ -70,7 +70,13 @@ def register(server, client, add_tool, feature=None):
             "the engine's full register snapshot to the response - this "
             "is filtering on the bridge side, not an engine-side "
             "optimization, since the engine loads them unconditionally "
-            "either way."
+            "either way. If the guest has paging on and part of the "
+            "range is not mapped in its page tables the read is refused "
+            "(409, error_code page_not_present) - nothing was read and "
+            "the guest was not disturbed. Where an execute breakpoint "
+            "is armed the read returns the original instruction byte, "
+            "not the breakpoint's 0xCC trap byte; mem_search, mem_scan, "
+            "mem_snapshot/mem_diff and batch_execute do the same."
         ),
         risk="read",
         title="Read Memory",
@@ -138,7 +144,9 @@ def register(server, client, add_tool, feature=None):
             "true, addr: <int>, actual_data: <base64>} (not an error) "
             "with the real current bytes, so a caller can re-read and "
             "retry instead of guessing or blindly clobbering. Omit "
-            "'expected' for an unconditional write."
+            "'expected' for an unconditional write. A range the guest's "
+            "page tables do not map is refused whole (409, error_code "
+            "page_not_present) - nothing is written."
         ),
         risk="mutate_guest",
         title="Write Memory",
@@ -438,7 +446,10 @@ def register_search(server, client, add_tool, feature=None, annotate=None):
             "count, which can exceed what's returned) and 'truncated' "
             "(whether it did) - a common byte value over a large range "
             "can match far more times than are useful to see at once, so "
-            "check 'truncated' rather than assume 'matches' is complete."
+            "check 'truncated' rather than assume 'matches' is complete. "
+            "'value' is unsigned and must fit 'width' (0..255, 0..65535 "
+            "or 0..4294967295); a larger one is refused (400), not cut "
+            "down."
         ),
         risk="read",
         title="Search Memory",
@@ -458,7 +469,9 @@ def register_search(server, client, add_tool, feature=None, annotate=None):
                 },
                 "value": {
                     "type": "integer",
-                    "description": "Value to search for.",
+                    "minimum": 0,
+                    "maximum": 0xFFFFFFFF,
+                    "description": "Value to search for. Unsigned; must fit 'width'.",
                 },
                 "width": {
                     "type": "integer",
@@ -493,10 +506,12 @@ def register_search(server, client, add_tool, feature=None, annotate=None):
             "adjust the fixed-byte count if it does. Returns 'matches' "
             "(up to 'limit' physical addresses), 'total' (the real match "
             "count, which can exceed what's returned) and 'truncated' "
-            "(whether it did). If an execute breakpoint is active inside "
+            "(whether it did). If an execute breakpoint is armed inside "
             "the range, the scan reads through its 0xCC trap byte to the "
-            "real instruction underneath - a plain mem_read over the "
-            "same address would see the trap."
+            "real instruction underneath, like every other memory read "
+            "does. Breakpoints are only armed "
+            "while the guest runs; while the debugger is paused memory "
+            "holds the original bytes."
         ),
         risk="read",
         title="Scan Memory Pattern",
@@ -540,14 +555,19 @@ def register_search(server, client, add_tool, feature=None, annotate=None):
             "Walk the DOS MCB chain and report which PSP owns which memory "
             "block. 'blocks' is the conventional memory layout; each "
             "block gets a 'symbol' field when a loaded symbol covers its "
-            "segment (debug_symbols_load) - omitted otherwise. "
+            "segment (debug_symbols_load) - omitted otherwise. A block "
+            "with pspSegment 8 belongs to the system; that includes "
+            "every conventional/UMA block mem_alloc handed out. "
             "'free_bytes'/'largest_free_bytes' summarize the free blocks "
             "so a caller doesn't have to walk 'blocks' just to answer "
             "'is there room'. 'truncated' is true if the walk was cut "
             "short (corrupt chain, or a 1000-block cap) - 'blocks' is "
             "then incomplete and free_bytes/largest_free_bytes may be an "
             "undercount, the same caveat mem_allocations documents for "
-            "its own analogous fields. Set detail:true to also get "
+            "its own analogous fields. Refused (409, error_code "
+            "page_not_present) while the guest has paging on and part "
+            "of its first megabyte, where the chain lives, is not "
+            "mapped. Set detail:true to also get "
             "'list_of_lists', 'dos_swappable_area', and 'first_shell' - "
             "raw physical addresses this route reads but drops by "
             "default, since nothing else here interprets them; each is "
@@ -740,15 +760,21 @@ def register_allocation(server, client, add_tool, feature=None):
             "'CONV' (conventional, default), 'UMA' (upper memory), or "
             "'XMS' (extended, via the page allocator - only supports "
             "'BEST_FIT'). Refuses (503) rather than guessing when no "
-            "free block is large enough, or when this API's own "
-            "allocation registry is already full - free some "
-            "allocations first (see mem_allocations). Pair with "
-            "mem_free: an address this returns must be freed through "
-            "mem_free, not assumed reclaimed automatically. Free it "
-            "before the DOS program that's active right now exits - "
-            "DOS reclaims a program's memory when it exits and can "
-            "hand it to something else, and mem_free refuses rather "
-            "than freeing a block whose owner has since changed."
+            "free block is large enough (error_code insufficient_memory), "
+            "or when this API's own allocation registry is already full "
+            "(registry_full) - free some allocations first (see "
+            "mem_allocations). Refuses (409) without running the DOS "
+            "allocator when the guest's MCB chain is damaged "
+            "(mcb_chain_corrupt) or area 'UMA' is asked for on a machine "
+            "without upper memory blocks (umb_unavailable), or a CONV/"
+            "UMA block is asked for while the guest has paging on and "
+            "part of its first megabyte is not mapped (page_not_present; "
+            "XMS still works then). A CONV/UMA "
+            "block is handed to the system (MCB owner 0x0008), so it is "
+            "not released when the running DOS program exits: it lives "
+            "until mem_free releases it or the guest frees it itself. "
+            "Pair with mem_free - nothing reclaims the block "
+            "automatically."
         ),
         risk="mutate_guest",
         title="Allocate Memory",
@@ -782,17 +808,22 @@ def register_allocation(server, client, add_tool, feature=None):
     add_tool(
         name="mem_free",
         description=(
-            "Free a block previously returned by mem_alloc. Refuses "
-            "(400) an address this API never allocated, one already "
-            "freed, or one it never got back a success for - never a "
-            "guess at what might be at that address. Also refuses if "
-            "the block's owner has changed since it was allocated: "
-            "DOS reclaims a conventional/UMA block when the program it "
-            "belonged to exits, and can hand that same memory to a "
-            "different, currently-running program - freeing it at that "
-            "point would corrupt that program's memory. Free a block "
-            "before the program active at mem_alloc time exits; this "
-            "is not a heap independent of DOS process lifetime."
+            "Free a block previously returned by mem_alloc; returns "
+            "{status: 'ok', addr}. Refuses (400, error_code "
+            "not_allocated) an address this API never allocated or one "
+            "already freed - never a guess at what might be at that "
+            "address. Also refuses (400, error_code owner_changed) a "
+            "conventional/UMA block whose MCB no longer shows what was "
+            "recorded for it: the guest has freed, resized or "
+            "overwritten it, and freeing it now could release memory a "
+            "running program holds. The entry is then dropped from the "
+            "allocation list, not freed. A conventional/UMA block "
+            "cannot be freed while the guest has paging on and part of "
+            "its first megabyte is not mapped (409, error_code "
+            "page_not_present): it stays allocated and listed, so the "
+            "same call works later. Blocks are not tied to the DOS "
+            "program that was running at mem_alloc time, so there is no "
+            "need to free before it exits."
         ),
         risk="mutate_guest",
         title="Free Memory",
@@ -817,8 +848,13 @@ def register_allocation(server, client, add_tool, feature=None):
     add_tool(
         name="mem_allocations",
         description=(
-            "List every block this API has allocated and not yet "
-            "freed, plus free-memory totals: 'conventionalFreeBytes' "
+            "List every block this API has allocated that is still "
+            "live (refused with 409 page_not_present while the guest "
+            "has paging on and part of its first megabyte is not "
+            "mapped) - not freed through mem_free and, for conventional/"
+            "UMA blocks, not freed, resized or overwritten by the guest "
+            "(such entries are dropped from the list) - plus "
+            "free-memory totals: 'conventionalFreeBytes' "
             "(total free conventional memory) and "
             "'conventionalLargestBlockBytes' (the single largest free "
             "block - what actually bounds the next mem_alloc call, "
@@ -851,8 +887,11 @@ def _mem_alloc(client, args):
 def _mem_free(client, args):
     import mcp.types as types
     body = {"addr": args["addr"]}
-    client.post("/api/v1/memory/free", json=body)
-    return [types.TextContent(type="text", text=json.dumps({"status": "ok"}))]
+    result = client.post("/api/v1/memory/free", json=body)
+    # Protocol 1.16 engines answer {"status": "ok", "addr": n}; older
+    # ones send an empty 200, which the client hands back as bytes.
+    out = result if isinstance(result, dict) else {"status": "ok"}
+    return [types.TextContent(type="text", text=json.dumps(out))]
 
 
 def _mem_allocations(client):

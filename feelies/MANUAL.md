@@ -152,7 +152,11 @@ operator configured; `mount_status` shows those directories plus
 whether mounting is locked. If `drive_swap` refuses with
 `outside_whitelist`, the image isn't under one of `mount_status`'s
 `allowed_image_roots` - that whitelist is operator-configured and
-cannot be bypassed from here.
+cannot be bypassed from here. The engine gives that one answer for
+everything outside the roots, so it does not tell you whether the file
+exists. Use the paths `mount_images` returns: a path that reaches a
+root through a symlinked alias (`/tmp/...` for `/private/tmp/...` on
+macOS) counts as outside too.
 
 Once every disk an install needs is mounted, `mount_lock` freezes the
 configuration - no further mount attempt succeeds, agent-initiated or
@@ -174,6 +178,19 @@ of times - replaying doesn't consume it. `recording_delete` removes
 one. The store is in-memory only and holds at most 20 recordings for
 the life of the process; nothing here survives a restart or needs
 cleanup on disk.
+
+The raw event list from `record_stop` can also be passed straight back
+as `input_sequence`'s `events`. A recording with mouse input starts
+with a cursor anchor, a `mouse_move` that carries the cursor position
+in guest pixels (`x_abs`/`y_abs`), so the relative movement that
+follows lands on the same pixels when replayed. Moves recorded while
+the mouse was not captured carry `x_norm`/`y_norm` (0.0-1.0 of the
+screen) as well.
+
+A sequence that ends with a key or button still pressed leaves it
+held. `replay_status` lists such inputs under `held`, and
+`replay_cancel` releases all of them, whether or not a chain is still
+running.
 
 This is the natural way to build a repeatable install script: drive an
 installer once by hand or with `input_sequence`, `record_stop` it with

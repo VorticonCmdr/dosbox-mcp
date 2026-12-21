@@ -10,7 +10,11 @@ def register(server, client, add_tool, feature=None):
         name="freeze_set",
         description=(
             "Lock a memory address to a value. The value is rewritten every "
-            "frame, trainer-style. Width is 1/2/4 bytes, little-endian."
+            "frame, trainer-style. Width is 1/2/4 bytes, little-endian. "
+            "'value' is unsigned and must fit 'width' (0..255, 0..65535 or "
+            "0..4294967295) - a larger one is refused (400), not cut down; "
+            "for a negative number send its two's complement. Calling again "
+            "with the same address updates the value."
         ),
         risk="mutate_guest",
         title="Freeze Memory Value",
@@ -27,7 +31,9 @@ def register(server, client, add_tool, feature=None):
                 },
                 "value": {
                     "type": "integer",
-                    "description": "Value to hold at the address.",
+                    "minimum": 0,
+                    "maximum": 0xFFFFFFFF,
+                    "description": "Value to hold at the address. Unsigned; must fit 'width'.",
                 },
                 "width": {
                     "type": "integer",
@@ -55,8 +61,9 @@ def register(server, client, add_tool, feature=None):
     add_tool(
         name="freeze_clear",
         description=(
-            "Remove a freeze. Pass an address to remove one, or omit to "
-            "clear all freezes."
+            "Remove a freeze. Pass an address to remove that one (404 if "
+            "nothing is frozen there; status 'removed'), or omit it to "
+            "clear all freezes (status 'cleared')."
         ),
         risk="mutate_guest",
         title="Clear Freeze",
@@ -101,5 +108,7 @@ def _freeze_clear(client, args):
         result = client.delete("/api/v1/memory/freeze",
                                json={"address": args["address"]})
     else:
+        # No body at all: the engine clears everything only for an
+        # empty body or {}, and answers 400 to any other one.
         result = client.delete("/api/v1/memory/freeze")
     return [types.TextContent(type="text", text=json.dumps(result))]

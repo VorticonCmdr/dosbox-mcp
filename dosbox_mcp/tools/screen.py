@@ -21,7 +21,11 @@ def register(server, client, add_tool, feature=None):
         name="screen_text",
         description=(
             "Read the DOS text-mode screen buffer as a string. "
-            "Works only in text modes (CGA/EGA/VGA/Hercules text)."
+            "Works only in text modes (CGA/EGA/VGA/Hercules text). "
+            "Rows and columns follow the live mode, so 43- and 50-line "
+            "screens come back whole. The header's 'hash' is the "
+            "text_hash (screen text only, not the cursor) - pass its 16 "
+            "hex digits to wait_for as baseline_hash."
         ),
         risk="read",
         title="Read Screen Text",
@@ -135,7 +139,12 @@ def register(server, client, add_tool, feature=None):
 
     add_tool(
         name="screen_info",
-        description="Frame metadata: resolution, pixel format, palette status.",
+        description=(
+            "Frame metadata: resolution, pixel format, palette status, "
+            "and frame_hash - a hash of pixels, palette, dimensions and "
+            "pixel format (a palette fade changes it), usable as "
+            "wait_for's baseline_hash with source 'frame'."
+        ),
         risk="read",
         title="Screen Info",
         schema={"type": "object", "properties": {}},
@@ -207,7 +216,8 @@ def _screen_capture(client, args):
         # about the bytes' real format, not just a shape mismatch: a
         # caller that reached this with format='raw' (only possible by
         # bypassing schema validation entirely) must not get raw pixel
-        # bytes back labeled image/jpeg.
+        # bytes back labeled image/jpeg. It also keeps spellings the
+        # engine answers 400 to ('jpg') from going out at all.
         return to_error_result(
             f"format must be 'png' or 'jpeg', got {fmt!r}",
             tool="screen_capture", code="invalid_argument",

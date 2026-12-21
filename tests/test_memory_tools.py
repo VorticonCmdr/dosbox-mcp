@@ -672,13 +672,20 @@ def test_mem_free_posts_addr():
 
 
 def test_mem_free_reports_ok_on_the_engines_empty_success_body():
-    # POST /memory/free returns 200 with no body on success (the engine
-    # never calls send_json on that path) - the handler must not choke
-    # on that, or assume the empty bytes/response object is JSON.
+    # Before protocol 1.16 POST /memory/free returned 200 with no body
+    # on success - the handler must not choke on that, or assume the
+    # empty bytes/response object is JSON.
     client = _FakeClient(b"")
     result = _mem_free(client, {"addr": 1048576})
     body = json.loads(result[0].text)
     assert body == {"status": "ok"}
+
+
+def test_mem_free_returns_the_engines_json_body_when_there_is_one():
+    # From protocol 1.16 on the route answers {"status", "addr"}.
+    client = _FakeClient({"status": "ok", "addr": 1048576})
+    result = _mem_free(client, {"addr": 1048576})
+    assert json.loads(result[0].text) == {"status": "ok", "addr": 1048576}
 
 
 def test_mem_free_propagates_a_dosbox_error_on_failure():

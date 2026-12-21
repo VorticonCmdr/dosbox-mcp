@@ -157,7 +157,15 @@ _OP_ONE_OF = [
                 "maximum": 0xFFFF,
                 "description": "I/O port address (0x0000..0xFFFF).",
             },
-            "value": {"type": "integer", "description": "Value to write."},
+            "value": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 0xFFFF,
+                "description": (
+                    "Value to write: 0..255 for width 1, 0..65535 for "
+                    "width 2."
+                ),
+            },
             "width": {
                 "type": "integer",
                 "enum": [1, 2],
@@ -178,7 +186,12 @@ _OP_ONE_OF = [
             },
             "value": {
                 "type": "integer",
-                "description": "Value to hold at the address.",
+                "minimum": 0,
+                "maximum": 0xFFFFFFFF,
+                "description": (
+                    "Value to hold at the address. Unsigned; must fit "
+                    "'width'."
+                ),
             },
             "width": {
                 "type": "integer",
@@ -233,10 +246,22 @@ def register(server, client, add_tool, feature=None):
             "there is no rollback. 'on_error' (default 'abort') stops "
             "applying further ops once one fails - a mem_cas conflict, "
             "a full freeze registry, a freeze_clear with nothing to "
-            "clear, or (only for a register-relative segment, whose "
+            "clear, (only for a register-relative segment, whose "
             "real address isn't known until execution) an out-of-range "
-            "address - the only failure modes reachable once every op "
-            "is otherwise fully validated before any op runs; set it to "
+            "address, or a mem_* range the guest's page tables do not "
+            "map (status 'page_not_present', nothing read or written "
+            "by that op), or a cpu_write of a segment register the "
+            "guest's protected mode does not take (status "
+            "'register_rejected' for a refused selector or any write "
+            "to cs, 'page_not_present' when the selector's descriptor "
+            "is unmapped; both carry 'message' and leave the register "
+            "unchanged) - the only failure modes reachable once every "
+            "op is otherwise fully validated before any op runs. That "
+            "validation is strict: numeric fields must be integers in "
+            "range, a port_write/freeze_set 'value' must fit its "
+            "'width', and one bad field or invalid base64 in any op "
+            "fails the whole request (400, naming ops[i]) before "
+            "anything is applied. Set on_error to "
             "'continue' to apply every op regardless of earlier "
             "outcomes. The response's 'results' is always exactly as "
             "long as the request's 'ops', index-correlated with it - an "

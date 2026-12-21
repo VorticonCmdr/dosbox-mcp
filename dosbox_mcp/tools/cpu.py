@@ -34,7 +34,17 @@ def register(server, client, add_tool, feature=None):
         description=(
             "Write a CPU register. General registers (eax..ebp) accept "
             "32-bit values. Segment registers (cs,ds,es,ss,fs,gs) accept "
-            "16-bit values and update the cached physical base."
+            "16-bit values and update the cached physical base. In "
+            "real and virtual 8086 mode a segment register takes any "
+            "value. In protected mode it is loaded like a guest MOV "
+            "would load it, with the same selector checks, and a "
+            "refused write (409) leaves the register unchanged: "
+            "error_code selector_rejected (selector outside its "
+            "descriptor table, wrong type or privilege, segment not "
+            "present), cs_write_unsupported (CS cannot be written in "
+            "protected mode at all), or page_not_present (the "
+            "selector's descriptor is on a page the guest has not "
+            "mapped)."
         ),
         risk="mutate_guest",
         title="Write CPU Register",

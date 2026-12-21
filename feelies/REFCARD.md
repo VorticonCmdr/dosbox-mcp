@@ -31,7 +31,8 @@ These work whether or not an engine is connected.
 ## Session and screen
 
 - **dosbox_status** (read-only) - machine and program state in one call.
-  `{}`
+  `is_shell` is true only while a shell waits at its prompt, not during
+  startup, a batch file or a running program. `{}`
 - **dosbox_shutdown** - shut the emulator down. Irreversible. `{}`
 - **session_info** (read-only) - base URL and token location for
   driving the REST API directly (never the token value). `{}`
@@ -45,15 +46,26 @@ These work whether or not an engine is connected.
   `{"key": "KBD_enter"}`
 - **input_sequence** - a timed sequence of key and mouse events on one
   timeline (each event has a `type`, its data, and an optional
-  `delay_ms`), or replay a stored recording by name instead.
+  `delay_ms`), or replay a stored recording by name instead. A
+  `mouse_move` takes `x_rel`/`y_rel`, `x_abs`/`y_abs` (guest pixels) or
+  `x_norm`/`y_norm` (0.0-1.0 of the screen); each pair goes together
+  and the last two cannot be combined. `frame` goes on every event or
+  on none (400 otherwise). The events of a record_stop result can be
+  passed back unchanged. 503 `event_queue_full` means nothing was
+  sent; retry shortly.
   `{"events": [{"key": "KBD_up"}, {"key": "KBD_enter", "delay_ms": 100}]}`
   or `{"recording": "install-run-1"}`
 - **input_type** - type a string, paced so the keyboard buffer keeps
-  up. `{"text": "dir *.exe"}`
+  up. The result says how many characters were `typed` and how many
+  `skipped` (no key on the US layout). `{"text": "dir *.exe"}`
 - **replay_status** (read-only) - progress of the current or most
   recently finished input_sequence chain: active, engine, total,
-  dispatched, remaining, elapsed_ms, drift_ms, current_frame. `{}`
-- **replay_cancel** - stop the running input_sequence chain early.
+  dispatched, remaining, elapsed_ms, drift_ms, current_frame, and
+  `held: {keys, buttons}` - what sequences have pressed and not
+  released, finished ones included. `{}`
+- **replay_cancel** - stop the running input_sequence chain early and
+  release every key and button that sequences left held, also when no
+  chain is running. Returns `{cancelled, released: {keys, buttons}}`.
   `{}`
 - **record_start** - start recording keyboard/mouse input. `{}`
 - **record_pause** - toggle pause on the running recording. `{}`
@@ -104,19 +116,23 @@ These work whether or not an engine is connected.
   address of my HP counter" workflow. `op` is `changed`, `unchanged`
   (or `equals`), `increased`, or `decreased`, each re-baselined against
   the *previous* mem_diff call, not the original snapshot.
-  `{"handle": "snap-1", "op": "decreased", "width": 2}`
+  `{"handle": 1, "op": "decreased", "width": 2}`
 - **mem_alloc** - allocate guest memory through the DOS/XMS allocator.
-  `area` is `CONV` (default), `UMA`, or `XMS` (best-fit only).
-  `{"size": 1024, "area": "CONV"}`
+  `area` is `CONV` (default), `UMA`, or `XMS` (best-fit only). The
+  block belongs to the system, not to the running program, and stays
+  until mem_free. `{"size": 1024, "area": "CONV"}`
 - **mem_free** - free a block previously returned by mem_alloc. Refuses
-  (409) if the block's owner has since changed. `{"addr": 4660}`
+  (`owner_changed`) if the guest has since freed or changed the block.
+  `{"addr": 4660}`
 - **mem_allocations** (read-only) - this API's own live allocations,
-  plus free-memory totals per area. `{}`
+  plus free-memory totals per area. Blocks the guest freed or changed
+  drop off the list. `{}`
 
 ## Freeze (feature: freeze)
 
 - **freeze_set** - lock an address to a value each frame (the trainer
-  primitive). `{"address": 4660, "value": 999, "width": 2}`
+  primitive). The value is unsigned and has to fit the width.
+  `{"address": 4660, "value": 999, "width": 2}`
 - **freeze_list** (read-only) - list active freezes. `{}`
 - **freeze_clear** - clear one freeze or all.
   `{"address": 4660}`
@@ -126,6 +142,10 @@ These work whether or not an engine is connected.
 - **cpu_read_registers** (read-only) - read all CPU registers: general,
   segment, eip, flags (feature: cpu_registers). `{}`
 - **cpu_write_register** - write a CPU register (feature: cpu_control).
+  In protected mode a segment register is checked like a guest MOV:
+  409 `selector_rejected` for a selector it would not load, 409
+  `cs_write_unsupported` for any write to CS, 409 `page_not_present`
+  when the descriptor is unmapped. The register is unchanged then.
   `{"register": "eax", "value": 0}`
 - **port_read** - read an x86 I/O port (feature: port_io). Not
   read-only: many ports change device state when read (0x3DA, 0x60,
@@ -142,17 +162,22 @@ backtrace work on any build regardless of the debugger capability. See
 PROTOCOL.md.
 
 - **debug_status** (read-only) - whether execution is paused. `{}`
-- **debug_pause** - pause at the current instruction. `{}`
-- **debug_continue** - resume; arms any breakpoints added while paused.
-  Returns immediately, does not wait for a breakpoint. `{}`
-- **debug_step** - execute 1-64 instructions, pause again.
-  `{"count": 1}`
+- **debug_pause** - pause at the current instruction. A no-op that
+  returns the same stop when already paused. `{}`
+- **debug_continue** - resume; breakpoints are disarmed while paused
+  and arm again here. Returns immediately, does not wait for a
+  breakpoint. `{}`
+- **debug_step** - execute 1-64 instructions, pause again. A burst that
+  reaches a breakpoint ends there (reason `breakpoint`). Status
+  `pending` means the stop is still on its way: fetch it with
+  debug_wait and the returned `resumed_from_stop_id`. `{"count": 1}`
 - **debug_step_over** - step over the current instruction if it's a
   call/int/loop/rep (plants a one-shot breakpoint past it and resumes);
   falls back to a plain step otherwise. The actual stop happens later -
   poll debug_wait with the returned `resumed_from_stop_id`. `{}`
 - **debug_run_to** - run until execution reaches segment:offset (a
   one-shot breakpoint). Same "stop happens later" shape as step_over.
+  The one-shot breakpoint goes away at the next stop of any kind.
   `{"segment": 4660, "offset": 256}`
 - **debug_step_out** - run until the current frame returns, via a
   backtrace-derived return address. `no_confident_caller_frame` (not an
@@ -161,15 +186,17 @@ PROTOCOL.md.
 - **debug_wait** - block until the debugger stops again (breakpoint,
   pause, or step), or timeout_ms elapses - one call instead of polling
   debug_status. Pass `since_stop_id` from a prior stop so one that
-  already happened isn't missed.
+  already happened isn't missed. Without it: the current stop when
+  paused, the next stop when running.
   `{"since_stop_id": 3, "timeout_ms": 5000}`
 - **debug_breakpoint_add** - add an execute/interrupt/memory
   breakpoint. Optional `once`, `ignore_count`, register/memory
   `condition`; memory breakpoints take `trigger: "write"` (default) or
-  `"read"`. `{"type": "interrupt", "int": 33, "ah": 61}`
+  `"read"`. Armed at once when added while the guest runs. At most 256.
+  `{"type": "interrupt", "int": 33, "ah": 61}`
 - **debug_breakpoint_list** (read-only) - list breakpoints; `id` is
   stable, `index` is positional and shifts as breakpoints are added or
-  removed. `{}`
+  removed. `active` is false for all of them while paused. `{}`
 - **debug_breakpoint_delete** - remove one by id or index, or all if
   both are omitted. `{"id": 1}`
 - **debug_watch_add** - add a named 16-bit watched variable at
@@ -243,14 +270,17 @@ address - anchoring absorbs that automatically.
   `start:false`. Anything without a dedicated tool can usually be done
   here. `name`/`seed`/`debug` tag the run, fix `math.random()`, and
   turn on a trace log (see script_log). Rejected while a script is
-  already running; rate-limited to one load per 2 seconds.
+  already running; rate-limited to one accepted load per 2 seconds
+  (after a compile error the next try is accepted after 100 ms).
   `{"script": "dosbox.type('hello')"}`
-- **script_start** - start a script loaded with `start:false`. `{}`
+- **script_start** - start a script loaded with `start:false`, or run
+  a finished one again (fresh Lua state, no reload needed). `{}`
 - **script_status** (read-only) - script state, its output table, and
   `log_path` if a debug log is active. `{}`
 - **script_log** (read-only) - tail (last 64 KB) of the current debug
   log; refused unless the loaded script was loaded with `debug:true`.
-  `{}`
+  A reload that fails to compile leaves the previous script and its
+  log in place. `{}`
 - **script_stop** - stop the running script. `{}`
 
 For watching a memory address frame-by-frame and logging every change
@@ -263,9 +293,12 @@ via `dosbox.mem_read_byte`/`dosbox.wait_frames`/`dosbox.output`, see
   compression?: 0-9}` - both optional; compression is set for `mode`
   and recording started atomically, refused with 409 if a capture is
   already running.
-- **video_capture_stop** - stop recording. `{}`
+- **video_capture_stop** - stop recording; status `stopped`, or
+  `not_capturing` when nothing was running. `{}`
 - **video_capture_status** (read-only) - capturing, mode, path, frames,
-  elapsed_ms, bytes_written, compression_level, last_stop_reason.
+  elapsed_ms, bytes_written, compression_level, last_stop_reason
+  (`none`, `clean`, `write_error`, `disk_space_low`, or `size_limit`
+  when the file reached the 4 GB limit of AVI and was closed cleanly).
   `{}`
 - **drive_list** (read-only) - every drive letter A-Z and what's
   mounted on each. `{}`
@@ -273,12 +306,19 @@ via `dosbox.mem_read_byte`/`dosbox.wait_frames`/`dosbox.output`, see
   configured directory/image roots. `{}`
 - **mount_images** (read-only) - image files under the configured
   image roots, grouped by root. `{}`
-- **drive_swap** - mount or swap a disk image onto a drive letter, for
-  multi-disk installs. `{"drive": "A", "image": "/path/to/disk2.img"}`
+- **drive_swap** - mount or swap a floppy or hard disk image onto a
+  drive letter, for multi-disk installs. A drive already on the letter
+  is unmounted first; Z: cannot be replaced. `drive` is one letter,
+  optionally with a colon. A path outside the image roots always gets
+  `outside_whitelist`, whether the file exists or not.
+  `{"drive": "A", "image": "/path/to/disk2.img"}`
 - **drive_mount** - mount a host directory as a drive letter (the
   directory-mount form of guest `MOUNT`). The path must resolve under
   a base directory the operator whitelisted (`mount_allowed_bases` in
-  the bridge config) and be free of symlink components.
+  the bridge config) and be free of symlink components. A path
+  outside the bases always gets `outside_whitelist`, also when it
+  reaches a base through a symlinked alias; a resolved path over 511
+  bytes gets `path_too_long`.
   `{"drive": "D", "path": "/home/user/dosgames/doom", "readonly": false}`
 - **mount_lock** - freeze the mount configuration; one-way for the
   life of the process. `{}`
@@ -290,13 +330,19 @@ via `dosbox.mem_read_byte`/`dosbox.wait_frames`/`dosbox.output`, see
   requests). Ops: `mem_read`, `mem_write`, `mem_cas`, `cpu_read`,
   `cpu_write`, `port_read`, `port_write`, `freeze_set`, `freeze_clear`.
   Not transactional - there's no rollback; `on_error` (`abort` or
-  `continue`) controls whether a failing op stops the rest.
+  `continue`) controls whether a failing op stops the rest. A
+  `cpu_write` of a segment register that protected mode refuses ends
+  in status `register_rejected`.
   `{"ops": [{"op": "mem_read", "offset": 4660, "len": 2}, {"op": "cpu_read"}]}`
 - **wait_for** (read-only) - block until a condition is true or
   timeout_ms elapses - one call instead of a poll loop. Conditions:
   `text` (screen substring match), `screen_change` (hash differs from
-  a prior screen_text/screen_info/screen_capture hash), `frames`
+  a prior screen_text or screen_info hash; an HTTP ETag is not one),
+  `frames`
   (count from now), `replay_done`, `memory` (addr/width/value/op),
   `stopped` (debugger builds only), `script_done`, `program` (name
-  match, or waits for it to change if pattern is omitted).
+  match, or waits for it to change if pattern is omitted). With a
+  scoped engine token a wait also needs the scope of what it watches
+  (media for text/screen_change, input for replay_done, debug for
+  stopped, script for script_done), else 403 `insufficient_scope`.
   `{"for": "text", "pattern": "Installation complete", "timeout_ms": 10000}`

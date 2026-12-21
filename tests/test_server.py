@@ -326,16 +326,35 @@ class TestInputSequenceSchema:
                  "x_rel": 5.0, "y_rel": -2.0}
         assert self._validates({"events": [event]})
 
-    def test_recorded_mouse_move_host_fields_do_not_round_trip(self):
-        # record_stop actually serializes a recorded mouse_move's
-        # absolute position as host_x_abs/host_y_abs (item 2.14), host
-        # window pixels - a different coordinate space from
-        # input_sequence's own x_abs/y_abs (guest DOS screen pixels).
-        # Reposting a dump verbatim must fail schema validation loudly
-        # rather than silently warp the cursor with the wrong numbers.
+    def test_recorded_mouse_move_host_fields_round_trip(self):
+        # record_stop serializes a recorded mouse_move's host window
+        # position as host_x_abs/host_y_abs. Engines from protocol 1.16
+        # on accept and ignore both, so a dump goes back as it is.
         event = {"type": "mouse_move", "t": 10.0, "frame": 1,
                  "x_rel": 5.0, "y_rel": -2.0,
+                 "host_x_abs": 320.0, "host_y_abs": 180.0,
+                 "x_norm": 0.5, "y_norm": 0.45}
+        assert self._validates({"events": [event]})
+
+    def test_recorded_cursor_anchor_round_trips(self):
+        # The event a recording puts ahead of its first mouse event:
+        # guest pixels as x_abs/y_abs, serialized as floats.
+        event = {"type": "mouse_move", "t": 10.0, "frame": 1,
+                 "x_rel": 0.0, "y_rel": 0.0,
+                 "x_abs": 160.0, "y_abs": 100.0}
+        assert self._validates({"events": [event]})
+
+    def test_host_fields_are_not_taken_on_other_event_types(self):
+        event = {"type": "mouse_button", "button": "left",
                  "host_x_abs": 320.0, "host_y_abs": 180.0}
+        assert not self._validates({"events": [event]})
+
+    def test_mouse_move_x_norm_without_y_norm_does_not_validate(self):
+        event = {"type": "mouse_move", "x_norm": 0.5}
+        assert not self._validates({"events": [event]})
+
+    def test_mouse_move_x_norm_out_of_range_does_not_validate(self):
+        event = {"type": "mouse_move", "x_norm": 1.5, "y_norm": 0.5}
         assert not self._validates({"events": [event]})
 
     def test_mouse_move_x_abs_and_y_abs_validate_together(self):
@@ -386,6 +405,22 @@ class TestInputSequenceSchema:
 
     def test_empty_events_array_does_not_validate(self):
         assert not self._validates({"events": []})
+
+    def test_mouse_deltas_are_bounded_like_the_engines(self):
+        # The engine answers 400 to an x_rel/y_rel/delta outside
+        # -32767..32767 (protocol 1.16); before that a huge one was
+        # narrowed to float, undefined behaviour past float's range.
+        for bad in (32768, -32768, 1e300):
+            assert not self._validates(
+                {"events": [{"type": "mouse_move", "x_rel": bad}]})
+            assert not self._validates(
+                {"events": [{"type": "mouse_move", "y_rel": bad}]})
+            assert not self._validates(
+                {"events": [{"type": "mouse_wheel", "delta": bad}]})
+        assert self._validates({"events": [
+            {"type": "mouse_move", "x_rel": 32767, "y_rel": -32767},
+            {"type": "mouse_wheel", "delta": -32767},
+        ]})
 
     def test_recording_name_pattern_matches_the_engine(self):
         assert not self._validates({"recording": "my recording!"})
@@ -453,6 +488,114 @@ def _call(server, name, args):
         return ctr.isError, ctr.content[0].text if ctr.content else None
 
     return asyncio.run(go())
+
+
+class TestValueBounds:
+    """Engines from protocol 1.16 on refuse a value that does not fit
+    its width instead of casting it; a negative or oversized one must
+    fail the tool's own schema, with a message naming the field."""
+
+    def _schema(self, name):
+        tools = {t.name: t for t in _list_tools(_build(mode="full"))}
+        return tools[name].inputSchema
+
+    def _validates(self, name, instance):
+        import jsonschema
+        try:
+            jsonschema.validate(instance=instance, schema=self._schema(name))
+            return True
+        except jsonschema.ValidationError:
+            return False
+
+    def test_freeze_set_value_is_unsigned_32_bit(self):
+        assert not self._validates("freeze_set", {"address": 0, "value": -1})
+        assert not self._validates(
+            "freeze_set", {"address": 0, "value": 0x100000000})
+        assert self._validates(
+            "freeze_set", {"address": 0, "value": 0xFFFFFFFF, "width": 4})
+
+    def test_port_write_value_is_at_most_a_word(self):
+        assert not self._validates("port_write", {"port": 0x60, "value": -1})
+        assert not self._validates(
+            "port_write", {"port": 0x60, "value": 0x10000, "width": 2})
+        assert self._validates(
+            "port_write", {"port": 0x60, "value": 0xFFFF, "width": 2})
+
+    def test_mem_search_value_is_unsigned_32_bit(self):
+        assert not self._validates(
+            "mem_search", {"start": 0, "end": 16, "value": -1})
+        assert self._validates(
+            "mem_search", {"start": 0, "end": 16, "value": 0xFFFFFFFF,
+                           "width": 4})
+
+    def test_debug_wait_since_stop_id_is_not_negative(self):
+        assert not self._validates("debug_wait", {"since_stop_id": -1})
+        assert self._validates("debug_wait", {})
+
+
+class TestIntegralFloatArguments:
+    """JSON Schema's "integer" matches 5.0, so validation lets it
+    through; the engine takes JSON integers only (protocol 1.16) and
+    would answer 400 to a body carrying 5.0. Arguments are normalised
+    once, in call_tool, before any handler sees them."""
+
+    def test_helper_converts_integral_floats_at_any_depth(self):
+        convert = server_module._integral_floats_to_ints
+        out = convert({"a": 5.0, "b": [1.0, {"c": 2.0}], "d": 0.5,
+                       "e": "5.0", "f": True, "g": None})
+        assert out == {"a": 5, "b": [1, {"c": 2}], "d": 0.5,
+                       "e": "5.0", "f": True, "g": None}
+        assert type(out["a"]) is int
+        assert type(out["b"][0]) is int
+        assert type(out["b"][1]["c"]) is int
+        assert out["f"] is True
+
+    def test_helper_leaves_non_finite_floats_alone(self):
+        convert = server_module._integral_floats_to_ints
+        out = convert({"a": float("inf"), "b": float("nan")})
+        assert out["a"] == float("inf")
+        assert out["b"] != out["b"]
+
+    def _server(self, seen):
+        def handler(request):
+            if request.url.path == "/api/v1/dosbox/info":
+                return httpx.Response(200, json={
+                    "version": "0.84-test", "mcp_protocol": "1.15",
+                    "features": {"freeze": True, "debugger": True,
+                                 "disassemble": True},
+                    "instance_id": "a" * 32,
+                })
+            seen.append(request)
+            return httpx.Response(200, json={"status": "ok"})
+
+        config = Config(base_url="http://127.0.0.1:8386", token="0" * 64)
+        conn = Connection(config, transport=httpx.MockTransport(handler))
+        return build_server(conn, mode="full")
+
+    def test_a_float_in_a_json_body_goes_out_as_an_integer(self):
+        seen = []
+        is_error, text = _call(self._server(seen), "freeze_set", {
+            "address": 4096.0, "value": 99.0, "width": 2.0})
+        assert not is_error, text
+        # The raw bytes, not a parsed body: 4096.0 and 4096 parse equal.
+        assert json.loads(seen[0].content) == {
+            "address": 4096, "value": 99, "width": 2}
+        assert b"." not in seen[0].content
+
+    def test_a_float_in_a_query_parameter_goes_out_as_an_integer(self):
+        seen = []
+        is_error, text = _call(self._server(seen), "debug_wait", {
+            "since_stop_id": 3.0, "timeout_ms": 1000.0})
+        assert not is_error, text
+        assert dict(seen[0].url.params) == {
+            "since_stop_id": "3", "timeout_ms": "1000"}
+
+    def test_a_float_in_a_path_segment_goes_out_as_an_integer(self):
+        seen = []
+        is_error, text = _call(self._server(seen), "debug_disassemble", {
+            "segment": 4660.0, "offset": 256.0, "count": 4.0})
+        assert not is_error, text
+        assert seen[0].url.path == "/api/v1/debug/disassemble/4660/256/4"
 
 
 class TestConcurrentDispatch:

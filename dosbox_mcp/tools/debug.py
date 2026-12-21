@@ -55,7 +55,11 @@ _DEBUG_CALL_SCHEMA = {
         "offset": {"type": "integer", "minimum": 0, "maximum": 0xFFFFFFFF},
         "stub_offset": {
             "type": "integer", "minimum": 0, "maximum": 0xFFFC,
-            "description": "near16 only: CS offset of the 4-byte return stub (default 0xFFFC).",
+            "description": (
+                "near16 only: CS offset of the 4-byte return stub (default "
+                "0xFFFC). Must be ordinary guest RAM, not video memory, an "
+                "EMS page or the HMA with A20 off."
+            ),
         },
         "registers": _DEBUG_CALL_REGISTERS,
         "memory": _DEBUG_CALL_MEMORY,
@@ -134,7 +138,14 @@ def register(server, client, add_tool, feature=None, annotate=None):
 
     add_tool(
         name="debug_pause",
-        description="Pause emulation at the current instruction.",
+        description=(
+            "Pause emulation at the current instruction. Returns the stop "
+            "record. Pausing while already paused does nothing and returns "
+            "the stop the guest is already in, with the same stop_id. "
+            "The guest's keyboard buffer is left alone, here and at a "
+            "breakpoint stop: keys typed or injected before the stop "
+            "are still delivered after the resume."
+        ),
         risk="mutate_guest",
         title="Pause Emulation",
         idempotent=True,
@@ -146,9 +157,12 @@ def register(server, client, add_tool, feature=None, annotate=None):
     add_tool(
         name="debug_continue",
         description=(
-            "Resume emulation from the current pause point. If breakpoints "
-            "were added while paused, they arm now and execution runs until "
-            "one is hit or it is paused again."
+            "Resume emulation from the current pause point. Breakpoints are "
+            "disarmed while paused and arm again now; execution runs until "
+            "one is hit or it is paused again. Returns at once with "
+            "resumed_from_stop_id - pass it to debug_wait as since_stop_id "
+            "to get the stop that follows. status is 'not_paused' when "
+            "there was nothing to resume."
         ),
         risk="mutate_guest",
         title="Resume Emulation",
@@ -161,11 +175,18 @@ def register(server, client, add_tool, feature=None, annotate=None):
         name="debug_step",
         description=(
             "Execute one instruction (or count, up to 64) and pause again. "
-            "Only breakpoints already armed by a prior debug_continue are "
-            "honored mid-burst with count > 1 - one added since is invisible "
-            "until the next continue - and IRQs are serviced only after the "
-            "whole burst, not between each instruction, so a large count "
-            "isn't equivalent to that many separate debug_step calls."
+            "Returns {status, debugging, resumed_from_stop_id, stop}. The "
+            "engine runs the step after accepting it and waits up to 2 s "
+            "for its stop: status 'ok' carries the new stop; status "
+            "'pending' has no stop - the step still happens, call "
+            "debug_wait with since_stop_id set to resumed_from_stop_id to "
+            "get it; 'not_paused' means nothing was paused to step. A "
+            "callback instruction (the stub behind an INT 21h, say) runs "
+            "its handler as part of the step. With count > 1 the first "
+            "instruction always runs; from the second on breakpoints are "
+            "armed, and reaching one ends the burst early with stop reason "
+            "'breakpoint' and the instruction under it not yet executed. "
+            "Any other burst ends with reason 'step'."
         ),
         risk="mutate_guest",
         title="Step Instruction",
@@ -195,10 +216,13 @@ def register(server, client, add_tool, feature=None, annotate=None):
             "happens arbitrarily later (poll debug_wait with the returned "
             "resumed_from_stop_id) - stepped_over:true means that's what "
             "happened. If the current instruction isn't one of those kinds "
-            "(or the emulator wasn't paused), it falls back to a plain step "
-            "instead: stepped_over:false, stepped:true, and stop already "
-            "has the new record synchronously (or stepped:false if nothing "
-            "was paused to begin with)."
+            "it falls back to a plain step instead: stepped_over:false, and "
+            "stop has the new record like debug_step's (status 'pending' "
+            "without a stop if it was not published within 2 s - then use "
+            "debug_wait the same way). status is 'not_paused' if nothing "
+            "was paused to begin with. The one-shot breakpoint is removed "
+            "at the next stop of any kind, not only when its target is "
+            "reached, and never shows in debug_breakpoint_list."
         ),
         risk="mutate_guest",
         title="Step Over",
@@ -213,7 +237,13 @@ def register(server, client, add_tool, feature=None, annotate=None):
             "Run until execution reaches segment:offset, by planting a "
             "one-shot breakpoint there and resuming - like debug_continue, "
             "the actual stop happens arbitrarily later (poll debug_wait "
-            "with the returned resumed_from_stop_id)."
+            "with the returned resumed_from_stop_id). The one-shot "
+            "breakpoint is removed at the next stop of any kind (another "
+            "breakpoint, a pause, a step), so if the guest stops somewhere "
+            "else first, call debug_run_to again. status is 'not_paused' "
+            "if nothing was paused. Refused (400) when segment:offset "
+            "wraps past 4 GiB or, with paging off, lies outside emulated "
+            "memory."
         ),
         risk="mutate_guest",
         title="Run To Address",
@@ -252,8 +282,13 @@ def register(server, client, add_tool, feature=None, annotate=None):
             "status is 'no_confident_caller_frame' (not an error) when it "
             "can't, since the same shaky-frame-pointer heuristics that make "
             "the walk uncertain would make the planted breakpoint just as "
-            "likely to land somewhere nonsensical. Check debug_backtrace "
-            "first if you want to know why before calling this."
+            "likely to land somewhere nonsensical. That includes a "
+            "caller whose call site is confirmed while BP does not look "
+            "like the frame of the routine at the PC (a routine without "
+            "a frame leaves BP at its caller's). Check debug_backtrace "
+            "first if you want to know why before calling this. The "
+            "one-shot breakpoint is removed at the next stop of any "
+            "kind, not only at its target."
         ),
         risk="mutate_guest",
         title="Step Out",
@@ -269,8 +304,15 @@ def register(server, client, add_tool, feature=None, annotate=None):
             "another pause, or a step), or timeout_ms elapses - one call "
             "instead of polling debug_status. Pass since_stop_id from a "
             "prior debug_status/debug_pause/debug_step/debug_continue "
-            "response (continue's is 'resumed_from_stop_id') so a stop "
-            "that already happened isn't missed. Returns {satisfied, "
+            "response (continue's, step's, step_over's, run_to's and "
+            "step_out's is 'resumed_from_stop_id') so a stop that already "
+            "happened isn't missed. Without since_stop_id the call returns "
+            "the current stop at once when the debugger is paused, and "
+            "otherwise waits for the next stop - it never returns a stop "
+            "that is already over. (Older engine builds treated an "
+            "omitted since_stop_id as 0 and handed back the last stop "
+            "even while running; pass the id to get the same answer from "
+            "both.) Returns {satisfied, "
             "debugging, stop_id, reason, registers, linear_eip, "
             "protected_mode, core, breakpoint, code_bytes}: reason is "
             "'paused', 'breakpoint', 'step', or 'never_stopped' (the "
@@ -295,7 +337,12 @@ def register(server, client, add_tool, feature=None, annotate=None):
             "properties": {
                 "since_stop_id": {
                     "type": "integer",
-                    "description": "Wait for a stop newer than this. Omit to wait for any stop since server start.",
+                    "minimum": 0,
+                    "description": (
+                        "Wait for a stop newer than this. Omit to get the "
+                        "current stop when paused, or the next stop when "
+                        "running."
+                    ),
                 },
                 "timeout_ms": {
                     "type": "integer",
@@ -312,16 +359,16 @@ def register(server, client, add_tool, feature=None, annotate=None):
     add_tool(
         name="debug_breakpoint_add",
         description=(
-            "Add a breakpoint. It is armed only when execution resumes "
-            "from a paused state, so pause first (debug_pause) or it sits "
-            "inert: on an emulator that has never been paused there is "
-            "nothing for debug_continue to resume, nothing gets armed, and "
-            "the breakpoint never fires while still reporting 'ok' with an "
-            "id and a debug_breakpoint_list entry. Any later pause/continue "
-            "cycle arms it. This is not specific to one kind - execute and "
-            "memory breakpoints were both observed sitting unarmed this "
-            "way, and every kind shares the same activation path. Check "
-            "'active' in debug_breakpoint_list to tell armed from inert. "
+            "Add a breakpoint. One added while the guest is running is "
+            "armed at once and comes back with active:true - no pause "
+            "needed. One added while paused comes back active:false and "
+            "arms on the next resume (debug_continue, debug_run_to, ...): "
+            "breakpoints are disarmed for as long as the debugger is "
+            "paused. At most 256 breakpoints exist; one more is refused "
+            "(409, error_code breakpoint_limit). segment:offset is "
+            "resolved the way the debugger resolves it and refused (400), "
+            "in every CPU mode, when it wraps past 4 GiB or, with paging "
+            "off, lies outside emulated memory. "
             "Three kinds:\n"
             "- execute: stop before the instruction at segment:offset runs.\n"
             "- interrupt: stop when the given INT is raised, optionally "
@@ -352,11 +399,12 @@ def register(server, client, add_tool, feature=None, annotate=None):
             "once=true (a once-only breakpoint self-deletes on its first "
             "match, before any condition/ignore_count could apply). Adding "
             "a breakpoint at a location that already has one is refused "
-            "(409) whenever either carries an ignore_count or condition - "
-            "only the first match at a location is ever evaluated, so a "
-            "second breakpoint there would silently never get its own "
-            "checked; delete the existing one first if you meant to "
-            "replace it."
+            "(409, error_code breakpoint_conflict) whenever either carries "
+            "an ignore_count or condition - only the first match at a "
+            "location is ever evaluated, so a second breakpoint there "
+            "would silently never get its own checked; delete the existing "
+            "one first if you meant to replace it. Same location means the "
+            "same resolved address: 1000:0010 and 1001:0000 collide."
         ),
         risk="mutate_guest",
         title="Add Breakpoint",
@@ -479,9 +527,11 @@ def register(server, client, add_tool, feature=None, annotate=None):
             "every genuine match at this breakpoint's location, including "
             "ones skipped by 'ignore_count' or a false 'condition' - it does "
             "not mean the emulator actually stopped that many times. "
-            "'active' is whether the breakpoint is armed, not whether it "
-            "has hit: one added while the emulator was never paused stays "
-            "false and cannot fire until a pause/continue cycle arms it."
+            "'active' is whether the breakpoint is armed right now, not "
+            "whether it has hit: true while the guest runs, false for "
+            "every breakpoint while the debugger is paused (they arm "
+            "again on resume). The one-shot breakpoint of debug_run_to/"
+            "debug_step_over/debug_step_out is not listed."
         ),
         risk="read",
         title="List Breakpoints",
@@ -526,7 +576,12 @@ def register(server, client, add_tool, feature=None, annotate=None):
             "and its live 16-bit value is read fresh (from guest memory, "
             "not a cached copy) every time debug_watch_list is called - "
             "the same IV/watch-panel concept the interactive debugger UI "
-            "has, exposed for automation. name is capped at 15 characters."
+            "has, exposed for automation. name is capped at 15 characters. "
+            "At most 256 watches exist and an address can be watched only "
+            "once: 409 with error_code watch_limit or watch_exists "
+            "otherwise. segment:offset is validated like a breakpoint "
+            "location (400 when it wraps past 4 GiB or, with paging off, "
+            "lies outside emulated memory)."
         ),
         risk="mutate_guest",
         title="Add Watch",
@@ -577,7 +632,9 @@ def register(server, client, add_tool, feature=None, annotate=None):
         name="debug_watch_delete",
         description=(
             "Remove a watched variable by its 'address' (see "
-            "debug_watch_list). Omit to clear every watch."
+            "debug_watch_list); every watch at that address goes (the "
+            "interactive debugger's IV command can create several). 404 "
+            "if there is none. Omit to clear every watch."
         ),
         risk="mutate_guest",
         title="Delete Watch",
@@ -608,9 +665,18 @@ def register(server, client, add_tool, feature=None, annotate=None):
             "CALL, LOOP*, JCXZ) jumps to, or null for anything else - "
             "including indirect/far branches, where 'text' still renders "
             "correctly but there's no separate address to read. 'bytes' is "
-            "the raw instruction bytes, base64. Stops early (truncated:true) "
-            "rather than decode an instruction that would run past the end "
-            "of emulated memory. Each instruction gets a 'symbol' field "
+            "the raw instruction bytes, base64. Where an execute "
+            "breakpoint is armed, 'bytes' and 'text' show the original "
+            "instruction, not the 0xCC trap byte. Stops early "
+            "(truncated:true) rather than decode an instruction that would "
+            "run past the end of emulated memory or, with paging on, into "
+            "a page the guest has not mapped; if the very first "
+            "instruction needs such a page the call fails instead (409, "
+            "error_code page_not_present). Reading never faults the "
+            "guest. A relative branch decoded with a 16-bit operand size "
+            "has its 'target' wrapped inside the segment's 64K, like IP, "
+            "and 'text' prints that same wrapped address. "
+            "Each instruction gets a 'symbol' field "
             "(and 'target_symbol' when 'target' is set) when a loaded "
             "symbol covers that address (debug_symbols_load) - omitted "
             "otherwise."
@@ -664,7 +730,13 @@ def register(server, client, add_tool, feature=None, annotate=None):
             "frame - including every frame reached through a far call, "
             "which this deliberately doesn't try to disambiguate from a "
             "near one (a wrong guess there would be worse than admitting "
-            "uncertainty). Treat 'low' frames' segment/offset as a guess. "
+            "uncertainty). Frame 1 is also 'low' when its call site is "
+            "confirmed but BP is probably not the frame of the routine at "
+            "the PC; debug_step_out answers no_confident_caller_frame in "
+            "the same cases. At a routine's first instruction, between "
+            "'push bp' and 'mov bp, sp', and at its ret, frame 1 is read "
+            "off the top of the stack. Treat 'low' frames' segment/offset "
+            "as a guess. "
             "'stopped_reason' says why the walk ended: 'max_frames' means "
             "it hit max_frames and might continue further; anything else "
             "means the chain itself ended or looked invalid there. Each "
@@ -718,9 +790,12 @@ def register(server, client, add_tool, feature=None, annotate=None):
             "its registers and ranges are withheld (withheld:true) unless "
             "allow_unrestored is true. Hardware interrupts stay off unless "
             "timers is true, so the same inputs give the same result. The "
-            "engine handles no other request while the routine runs; "
-            "max_cycles and timeout_ms bound it. Needs a debugger build "
-            "(feature debug_call); limits are in "
+            "engine handles no other request while the routine runs "
+            "(only GET /api/v1/status still answers, with busy:true); "
+            "max_cycles and timeout_ms bound it. A near16 return stub "
+            "(stub_offset) has to lie in ordinary RAM: video memory, an "
+            "EMS page or the HMA with A20 off is refused (400). Needs a "
+            "debugger build (feature debug_call); limits are in "
             "dosbox_status(detail:true).info.capabilities.debug_call."
         ),
         risk="mutate_guest",

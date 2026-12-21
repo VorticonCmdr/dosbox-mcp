@@ -106,6 +106,41 @@ def test_step_with_no_args_posts_an_empty_body():
     assert client.last_kwargs["json"] == {}
 
 
+def test_step_passes_a_pending_answer_through_without_a_stop():
+    # The engine waits up to 2 s for the step's stop; past that it
+    # answers 'pending' and the caller polls debug_wait with
+    # resumed_from_stop_id. Annotation must cope with the missing stop.
+    response = {"status": "pending", "debugging": False,
+                "resumed_from_stop_id": 7}
+    client = _FakeClient(response)
+
+    result = _step(client, {}, annotate=lambda seg, off: "sym")
+
+    assert json.loads(result[0].text) == response
+
+
+def test_step_over_passes_a_pending_fallback_step_through():
+    response = {"status": "pending", "stepped_over": False,
+                "debugging": False, "resumed_from_stop_id": 7}
+    client = _FakeClient(response)
+
+    result = _step_over(client, annotate=lambda seg, off: "sym")
+
+    assert json.loads(result[0].text) == response
+
+
+def test_wait_without_since_stop_id_sends_none():
+    # Left to the engine on purpose: it returns the current stop when
+    # paused and waits for the next one when running. A bridge-side
+    # default of 0 would bring back the pre-1.16 "last stop, however
+    # old" answer.
+    client = _FakeClient({"satisfied": False})
+
+    _wait(client, {"timeout_ms": 1000})
+
+    assert client.last_kwargs["params"] == {"timeout_ms": 1000}
+
+
 def test_step_over_posts_with_no_body():
     client = _FakeClient({"status": "ok", "stepped_over": True})
 

@@ -22,6 +22,8 @@ MAX_RECORDING_NAME_LENGTH = 64
 MAX_EVENT_TIME_MS = 24 * 60 * 60 * 1000  # 24 hours
 MAX_EVENT_FRAME = 1_000_000_000
 MAX_MOUSE_COORDINATE = 65535
+# MaxMouseDelta: bound on x_rel/y_rel/delta of an input_sequence event.
+MAX_MOUSE_DELTA = 32767
 # RecordingStore::IsValidName's exact rule (also enforced server-side,
 # this is belt-and-suspenders so a bad name never round-trips at all).
 _RECORDING_NAME_PATTERN = "^[A-Za-z0-9_-]+$"
@@ -58,10 +60,10 @@ _COMMON_EVENT_PROPS = {
         "maximum": MAX_EVENT_FRAME,
         "description": (
             "Fire on this rendered frame number instead of by elapsed "
-            "time. A 'frame' field on any event in the chain makes the "
-            "whole chain dispatch through the frame-timed engine "
-            "instead of the wall-clock-timed one - see this tool's own "
-            "description."
+            "time. Give it on every event of the chain or on none: a "
+            "chain with 'frame' dispatches through the frame-timed "
+            "engine instead of the wall-clock-timed one, and one where "
+            "only some events carry it is refused (400)."
         ),
     },
 }
@@ -80,10 +82,14 @@ _TYPE_SPECIFIC_PROPS = {
     "mouse_move": {
         "x_rel": {
             "type": "number",
+            "minimum": -MAX_MOUSE_DELTA,
+            "maximum": MAX_MOUSE_DELTA,
             "description": "Horizontal mouse delta in pixels, positive is right.",
         },
         "y_rel": {
             "type": "number",
+            "minimum": -MAX_MOUSE_DELTA,
+            "maximum": MAX_MOUSE_DELTA,
             "description": "Vertical mouse delta in pixels, positive is down.",
         },
         # Warps the cursor directly instead of moving it relatively -
@@ -91,7 +97,8 @@ _TYPE_SPECIFIC_PROPS = {
         # sequence event. A recorded event's own x_abs/y_abs (host
         # window pixels, not this coordinate space) are never round-
         # tripped back through this field - see record_stop's
-        # 'host_x_abs'/'host_y_abs'.
+        # 'host_x_abs'/'host_y_abs'. The one recorded event that does
+        # carry x_abs/y_abs is the cursor anchor, in guest pixels.
         "x_abs": {
             "type": "integer",
             "minimum": 0,
@@ -111,6 +118,40 @@ _TYPE_SPECIFIC_PROPS = {
             "maximum": MAX_MOUSE_COORDINATE,
             "description": "Guest pixel Y position. See 'x_abs'.",
         },
+        "x_norm": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1,
+            "description": (
+                "Pointer X position as a fraction of the emulated "
+                "screen, 0.0 (left) to 1.0 (right). Moves the mouse "
+                "the way an uncaptured host pointer does: the DOS "
+                "mouse driver places its cursor from it. Recordings "
+                "made with the mouse not captured carry it. Must be "
+                "given together with 'y_norm', or not at all, and not "
+                "on an event that has 'x_abs'/'y_abs'."
+            ),
+        },
+        "y_norm": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1,
+            "description": "Pointer Y position, 0.0 (top) to 1.0 (bottom). See 'x_norm'.",
+        },
+        # Accepted so that a record_stop dump can be passed back as it
+        # is; the engine ignores both.
+        "host_x_abs": {
+            "type": "number",
+            "description": (
+                "Ignored. Present in recorded events (host window "
+                "pixels at record time) and allowed here so a "
+                "recording can be replayed unchanged."
+            ),
+        },
+        "host_y_abs": {
+            "type": "number",
+            "description": "Ignored. See 'host_x_abs'.",
+        },
     },
     "mouse_button": {
         "button": {
@@ -126,6 +167,8 @@ _TYPE_SPECIFIC_PROPS = {
     "mouse_wheel": {
         "delta": {
             "type": "number",
+            "minimum": -MAX_MOUSE_DELTA,
+            "maximum": MAX_MOUSE_DELTA,
             "description": "Wheel movement.",
         },
     },
@@ -163,11 +206,11 @@ def _event_branch(type_name, *, type_required, required=(),
 # also what stops an event from accidentally satisfying more than one
 # branch (oneOf requires exactly one match).
 #
-# 'key' itself is required on a key event even though the engine
-# would accept one without it: it falls back to jev.value("key",
-# "KBD_NONE"), a valid name that presses nothing, so a keyless event -
-# or a bare {} / {"pressed": true}, which would otherwise match this
-# branch - is armed and "dispatched" as a silent no-op. Requiring it
+# 'key' itself is required on a key event. Engines from protocol 1.16
+# on refuse one without a string 'key' (400); older ones fell back to
+# KBD_NONE, a valid name that presses nothing, so a keyless event - or
+# a bare {} / {"pressed": true}, which would otherwise match this
+# branch - was armed and "dispatched" as a silent no-op. Requiring it
 # only narrows this one branch (the other three are still kept apart
 # by their required 'type' enum), so no event that used to match
 # exactly one branch can now match two.
@@ -176,7 +219,8 @@ _EVENT_ONE_OF = [
     _event_branch(
         "mouse_move",
         type_required=True,
-        dependent_required={"x_abs": ["y_abs"], "y_abs": ["x_abs"]},
+        dependent_required={"x_abs": ["y_abs"], "y_abs": ["x_abs"],
+                            "x_norm": ["y_norm"], "y_norm": ["x_norm"]},
     ),
     _event_branch("mouse_button", type_required=True),
     _event_branch("mouse_wheel", type_required=True),
@@ -187,9 +231,16 @@ def register(server, client, add_tool, feature=None):
     add_tool(
         name="input_type",
         description=(
-            "Type a string on the DOS keyboard. Characters are injected "
+            "Type a string on the DOS keyboard (503 event_queue_full "
+            "if the emulator had no room to schedule it: nothing was "
+            "typed, retry shortly). Characters are injected "
             "with pacing so the 8-slot i8042 buffer never overflows. "
-            "Supports printable ASCII and common symbols (US layout)."
+            "Supports printable ASCII and common symbols (US layout). "
+            "Characters with no key on that layout are left out, not "
+            "an error: the result's 'chars' is the bytes of text "
+            "received, 'typed' how many became keystrokes and 'skipped' "
+            "the rest - check 'skipped' is 0 before assuming the whole "
+            "string arrived."
         ),
         risk="mutate_guest",
         title="Type Text",
@@ -258,17 +309,36 @@ def register(server, client, add_tool, feature=None):
             "progress and replay_cancel to stop it early. Refused with "
             "a 409 if a chain of the same kind (timed via "
             "'t'/'delay_ms', or frame-relative via a 'frame' field on "
-            "any event - a stored recording always replays frame-"
-            "relative) is already running, or 404 if 'recording' names "
-            "nothing stored. "
+            "every event - a stored recording always replays frame-"
+            "relative) is already running, 404 if 'recording' names "
+            "nothing stored, 400 if only some events have 'frame', or "
+            "503 event_queue_full (nothing sent, retry shortly) if the "
+            "emulator had no room to schedule the chain. "
             "Mouse movement is relative by default (x_rel/y_rel deltas "
             "from the current cursor position); give both 'x_abs' and "
             "'y_abs' on a mouse_move event to warp to an exact guest "
             "pixel position instead (see mouse_position/"
-            "mouse_set_position for the same thing outside a sequence). "
+            "mouse_set_position for the same thing outside a sequence), "
+            "or both 'x_norm' and 'y_norm' (0.0-1.0) to place the "
+            "pointer as a fraction of the screen, like an uncaptured "
+            "host mouse; x_abs/y_abs and x_norm/y_norm cannot be "
+            "combined on one event. The 'events' of a record_stop "
+            "result can be passed back here unchanged: host_x_abs/"
+            "host_y_abs are accepted and ignored, and the recording's "
+            "first mouse event is preceded by a cursor anchor (a "
+            "mouse_move with x_abs/y_abs) so the replay starts from "
+            "the same cursor position. "
             "A click is a mouse_button press event followed by a "
             "release event. Unknown fields are rejected with an error "
-            "naming the allowed ones."
+            "naming the allowed ones; so are a key event without a "
+            "'key' and an x_rel/y_rel/delta outside -32767..32767. "
+            "'frame' numbers count from the first frame rendered after "
+            "the chain was armed. A sequence that ends with a key or "
+            "button still pressed leaves it held - send the release "
+            "yourself, or call replay_cancel, which releases everything "
+            "held (replay_status lists it under 'held') - while one "
+            "that is cancelled or aborts itself releases what it had "
+            "pressed."
         ),
         risk="mutate_guest",
         title="Inject Input Sequence",
@@ -370,11 +440,15 @@ def register(server, client, add_tool, feature=None):
             "Progress of the current (or most recently finished) "
             "input_sequence chain: active, engine (pic/frame/mixed/"
             "none), total, dispatched, remaining, elapsed_ms, "
-            "drift_ms, current_frame. Keeps reporting the finished "
+            "drift_ms, current_frame, and held {keys, buttons}: the "
+            "KBD_* keys and mouse buttons that sequences have pressed "
+            "and not released, including what finished sequences left "
+            "down (replay_cancel releases them). Keeps reporting the finished "
             "run's numbers after it stops, is cancelled, or "
             "self-aborts (stuck too long waiting for keyboard buffer "
-            "space) - checking status right after is the normal "
-            "sequence, not an error."
+            "space - counted in emulated time, so a pause or debugger "
+            "stop does not use it up) - checking status right after is "
+            "the normal sequence, not an error."
         ),
         risk="read",
         title="Replay Status",
@@ -389,8 +463,15 @@ def register(server, client, add_tool, feature=None):
             "Cancel the running input_sequence chain, if any - drains "
             "it immediately instead of letting it run to completion. "
             "Safe to call when nothing is running (returns "
-            "cancelled:false rather than erroring). Use this instead "
-            "of waiting out a sequence armed by mistake."
+            "cancelled:false rather than erroring). Keys and mouse "
+            "buttons the cancelled chain had pressed and not yet "
+            "released are released, and so is everything that already "
+            "finished sequences left held, chain or no chain - this is "
+            "the one call that gets back to nothing held down or "
+            "auto-repeating in the guest. Returns {cancelled, released "
+            "{keys, buttons}}: 'released' names what was let go, "
+            "'cancelled' only says whether a chain was running. Use "
+            "this instead of waiting out a sequence armed by mistake."
         ),
         risk="mutate_guest",
         title="Cancel Replay",
@@ -446,7 +527,12 @@ def register(server, client, add_tool, feature=None):
             "include_events:false to omit the captured events from the "
             "response body, useful "
             "once you're also saving by name and don't need the raw "
-            "list. The response's 'truncated' is true if the recording "
+            "list. The events can be passed to input_sequence as they "
+            "are. A mouse_move has x_rel/y_rel plus host_x_abs/"
+            "host_y_abs (host window pixels, for inspection only) and, "
+            "when the mouse was not captured, x_norm/y_norm; the first "
+            "mouse event is preceded by a cursor anchor, a mouse_move "
+            "with x_abs/y_abs in guest pixels. The response's 'truncated' is true if the recording "
             "hit the 32000-event cap and lost the tail."
         ),
         risk="mutate_guest",

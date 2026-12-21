@@ -11,10 +11,17 @@ def register(server, client, add_tool, feature=None):
         description=(
             "Machine state: what program is running, which drives are "
             "mounted, and the engine version - one call answers 'what is "
-            "the machine doing right now'. This is a curated summary, not "
+            "the machine doing right now'. 'is_shell' is true only while "
+            "a DOS shell waits at its prompt, so it also answers 'can I "
+            "type a command now': it is false during startup, while a "
+            "batch file runs and while a program or command is running. "
+            "This is a curated summary, not "
             "a passthrough of the underlying routes; set detail:true for "
             "the full raw payload (every unmounted drive letter, build "
-            "capabilities and limits, internal timing fields)."
+            "capabilities and limits, internal timing fields, and "
+            "'busy': true while the engine is inside one long API "
+            "command, which is why 'emulation' can read 'stalled' "
+            "without a hang)."
         ),
         risk="read",
         title="Machine Status",

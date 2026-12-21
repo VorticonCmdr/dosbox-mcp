@@ -15,9 +15,10 @@ def register(server, client, add_tool, feature=None):
             "is the post-shader output at window resolution as shown "
             "on screen. 'compression' (0-9, store-only to maximum) is "
             "set for that mode and the recording started atomically in "
-            "this one call - it is refused with a 409 if a capture is "
-            "already running, since the zlib level is latched at start "
-            "and a mid-recording change would silently not apply."
+            "this one call. Refused with a 409 whenever a capture is "
+            "already running, whatever the arguments: neither a new "
+            "mode nor a new compression level would apply to the "
+            "running recording. Stop it first (video_capture_stop)."
         ),
         risk="mutate_guest",
         title="Start Video Capture",
@@ -44,7 +45,11 @@ def register(server, client, add_tool, feature=None):
 
     add_tool(
         name="video_capture_stop",
-        description="Stop ZMBV video recording.",
+        description=(
+            "Stop ZMBV video recording. Safe to repeat: status is "
+            "'stopped' when a running capture was ended and "
+            "'not_capturing' when there was none."
+        ),
         risk="mutate_guest",
         title="Stop Video Capture",
         interact_ok=True,
@@ -60,7 +65,12 @@ def register(server, client, add_tool, feature=None):
             "the host filesystem path, frames written, elapsed_ms "
             "(measured from when the file was actually created, not "
             "from the start call), bytes_written, the configured "
-            "compression_level, and why the last recording ended. "
+            "compression_level, and why the last recording ended "
+            "(last_stop_reason: none, clean, write_error, "
+            "disk_space_low, or size_limit - the file reached the 4 GB "
+            "limit of the AVI format and was closed cleanly; start a "
+            "new capture to keep recording). bytes_written is a 64-bit "
+            "count. "
             "path/frames/elapsed_ms/bytes_written keep reporting the "
             "last recording's final values after it stops - checking "
             "right after stopping is the normal sequence. frames "
@@ -167,14 +177,29 @@ def register_drive(server, client, add_tool, feature=None):
             "resolve under one of mount_status's allowed_image_roots - "
             "an operator-configured whitelist, not something this "
             "call can bypass - and mounting must not be locked "
-            "(mount_lock). On refusal, error_code is one of "
-            "missing_field, invalid_drive_letter, mount_locked, "
-            "file_not_found, mount_failed, or a mount-policy reason "
-            "(does_not_resolve, not_regular_file, symlink_component, "
-            "system_path, outside_whitelist, not_a_disk_image). This "
-            "constructs real disk I/O with the emulator blocked under "
-            "a 5-second deadline, and does not check that the target "
-            "drive letter is currently mounted before replacing it."
+            "(mount_lock). A path outside the roots always gets "
+            "outside_whitelist, whether the file exists or not, and so "
+            "does a path that reaches a root only through a symlinked "
+            "alias - pass the paths mount_images returns. A drive already on the letter is unmounted "
+            "first, then replaced; the internal Z: drive cannot be "
+            "replaced. Hard disk images (anything over 2880 KB) get the "
+            "geometry IMGMOUNT would detect; CD-ROM images (ISO, CUE) "
+            "cannot be swapped in. On refusal nothing was changed and "
+            "error_code is one of missing_field, invalid_drive_letter, "
+            "mount_locked, file_not_found, mount_failed, virtual_drive "
+            "(the letter is the internal drive), unmount_refused (the "
+            "drive on the letter would not unmount), "
+            "unsupported_image_type (a CD-ROM image), unknown_geometry "
+            "(a hard disk image whose CHS geometry cannot be detected), "
+            "or a mount-policy reason (does_not_resolve, "
+            "not_regular_file, symlink_component, system_path, "
+            "outside_whitelist, not_a_disk_image; the others are only "
+            "given for paths inside the roots), or page_not_present "
+            "(409: the guest has paging on and part of its first "
+            "megabyte is unmapped, so the DOS drive tables cannot be "
+            "updated right now). This constructs real "
+            "disk I/O with the emulator blocked under a 5-second "
+            "deadline."
         ),
         risk="mutate_guest",
         title="Swap Disk Image",
@@ -185,7 +210,7 @@ def register_drive(server, client, add_tool, feature=None):
             "properties": {
                 "drive": {
                     "type": "string",
-                    "description": "Drive letter, e.g. 'A'.",
+                    "description": "Drive letter: one letter A-Z, optionally followed by a colon, e.g. 'A' or 'a:'.",
                 },
                 "image": {
                     "type": "string",
@@ -207,17 +232,27 @@ def register_drive(server, client, add_tool, feature=None):
             "resolve under one of mount_status's allowed_bases - an "
             "operator-configured whitelist, not something this call "
             "can bypass - and mounting must not be locked "
-            "(mount_lock). On refusal, error_code is one of "
-            "missing_field, invalid_drive_letter, mount_locked, "
-            "not_a_directory, or a mount-policy reason (does_not_resolve, "
-            "symlink_component, system_path, outside_whitelist). "
-            "Mirrors an already-mounted letter the same way MOUNT itself "
-            "does: it overwrites whatever was there, no unmount required "
-            "first. The path must already be free of symlinks in every "
+            "(mount_lock). On refusal nothing was changed and "
+            "error_code is one of missing_field, invalid_drive_letter, "
+            "mount_locked, not_a_directory, path_too_long (the resolved "
+            "directory is longer than 511 bytes), virtual_drive (the "
+            "internal Z: drive cannot be replaced), unmount_refused (the "
+            "drive on the letter would not unmount), page_not_present "
+            "(409: the guest has paging on and part of its first "
+            "megabyte is unmapped), or a mount-policy reason "
+            "(does_not_resolve, symlink_component, system_path, "
+            "outside_whitelist). A path outside the allowed bases "
+            "always gets outside_whitelist, whether it exists or not "
+            "and whatever it is; the other reasons are only given for "
+            "paths inside them. Unlike MOUNT, an already-mounted letter "
+            "is not refused: the drive on it is unmounted first, then "
+            "replaced. The path must already be free of symlinks in every "
             "component - resolve it client-side before calling, since "
             "the policy check deliberately looks at the raw path, not "
             "where it resolves to, so a symlink anywhere along the way "
-            "is refused even if the real target would be allowed."
+            "is refused even if the real target would be allowed. A "
+            "path that reaches a base only through a symlinked alias of "
+            "it counts as outside (outside_whitelist)."
         ),
         risk="mutate_guest",
         title="Mount Directory",
@@ -229,7 +264,7 @@ def register_drive(server, client, add_tool, feature=None):
             "properties": {
                 "drive": {
                     "type": "string",
-                    "description": "Drive letter, e.g. 'C'.",
+                    "description": "Drive letter: one letter A-Z, optionally followed by a colon, e.g. 'C' or 'c:'.",
                 },
                 "path": {
                     "type": "string",

@@ -57,7 +57,9 @@ def register(server, client, add_tool, feature=None):
         name="port_write",
         description=(
             "Write to an x86 I/O port. Width is 1 (byte) or 2 (word). "
-            "For Mode X unchaining, Hercules graphics, hardware config."
+            "For Mode X unchaining, Hercules graphics, hardware config. "
+            "'value' must fit 'width' (0..255 for a byte, 0..65535 for a "
+            "word); a larger one is refused (400), not truncated."
         ),
         risk="mutate_guest",
         title="Write I/O Port",
@@ -78,7 +80,9 @@ def register(server, client, add_tool, feature=None):
                 },
                 "value": {
                     "type": "integer",
-                    "description": "Value to write.",
+                    "minimum": 0,
+                    "maximum": 0xFFFF,
+                    "description": "Value to write: 0..255 for width 1, 0..65535 for width 2.",
                 },
                 "width": {
                     "type": "integer",

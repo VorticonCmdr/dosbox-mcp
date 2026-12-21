@@ -32,9 +32,19 @@ def register(server, client, add_tool, feature=None):
             "tags the run; seed fixes math.random()'s sequence; "
             "debug:true writes a timestamped trace log to disk, readable "
             "via script_log even after the script finishes or errors. "
+            "The source may contain UTF-8 (comments, strings), at most "
+            "256 KiB. A load that fails to compile (400) leaves the "
+            "previously loaded script in place, with its name and log. "
+            "dosbox.type returns the number of characters it skipped "
+            "(no key on the US layout). Functions that yield "
+            "(dosbox.wait_frames and the like) raise an error when "
+            "called inside a coroutine the script created itself - call "
+            "them from the script's main body. "
             "Rejected while a script is already running - call "
-            "script_stop first. Rate-limited to one load per 2 seconds; "
-            "a 429's message names the wait."
+            "script_stop first. Rate-limited to one accepted load per 2 "
+            "seconds; a 429's message names the wait. A load the engine "
+            "refuses with 400 (a compile error) can be sent again after "
+            "100 ms, so fixing a script does not cost the full wait."
         ),
         risk="mutate_guest",
         title="Load Script",
@@ -86,7 +96,11 @@ def register(server, client, add_tool, feature=None):
         description=(
             "Start the currently loaded script. Only needed after "
             "script_load was called with start:false - by default "
-            "script_load already starts it."
+            "script_load already starts it - or to run a script again "
+            "after it finished, failed or was stopped: no reload is "
+            "needed, and the new run starts from a fresh Lua state "
+            "with no globals left over from the earlier one. Refused "
+            "(400) with nothing loaded or while the script is running."
         ),
         risk="mutate_guest",
         title="Start Script",
@@ -99,6 +113,10 @@ def register(server, client, add_tool, feature=None):
         name="script_status",
         description=(
             "Check the running script's state and read its output table. "
+            "state is 'idle' before any load, 'loaded' between a load "
+            "and its start, then 'running' or 'yielded', ending in "
+            "'completed' or 'error' (with 'error' text, capped at 4096 "
+            "bytes). "
             "Scripts communicate results through dosbox.output['key'] = "
             "value. log_path is present when the loaded script requested "
             "a debug log (script_load debug:true) - read its content via "
@@ -115,11 +133,12 @@ def register(server, client, add_tool, feature=None):
         description=(
             "Tail of the current debug log (up to the last 64 KB), for a "
             "script loaded with debug:true. Refused if the currently "
-            "loaded script wasn't - including a reload that failed to "
-            "compile, which drops access to whatever was loaded before "
-            "it. The log survives after the script finishes or errors, "
-            "but loading a fresh script without debug:true drops access "
-            "to the previous one. Two distinct not-found cases: the "
+            "loaded script wasn't. A reload that fails to compile "
+            "changes nothing: the previous script stays loaded and its "
+            "log stays readable. The log survives after the script "
+            "finishes or errors, but loading a fresh script without "
+            "debug:true drops access to the previous one. Two distinct "
+            "not-found cases: the "
             "debug log never opened on the engine side (rare - load "
             "still succeeds without one), or the file became unreadable "
             "on disk after the fact. The last line can be torn if read "
