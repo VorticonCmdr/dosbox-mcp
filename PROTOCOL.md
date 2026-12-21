@@ -1316,7 +1316,9 @@ changed and the version it produces.
   shape loses a field, but several defaults and refusals change, so
   this is a minor like 1.2.0 and 1.7.0 before it, not a patch; each
   item below is marked in the text above with "since 1.16.0".
-  Additive: `input/type` answers `typed` and `skipped`; `status` gains
+  Additive: a batch `cpu_read` result carries `emulated_time_ms` (the
+  engine's scheduler clock, which stands still while the guest is
+  paused); Lua gains `dosbox.emulated_time_ms()`; `input/type` answers `typed` and `skipped`; `status` gains
   `busy`; `memory/free` answers `{status, addr}` where it sent an
   empty 200; `script/status` has the state `loaded`; `capture/video/
   stop` reports `stopped` or `not_capturing`; batch ops can end in
