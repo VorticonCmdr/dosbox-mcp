@@ -47,6 +47,10 @@ const TOOLS = [
   ["freeze_list", true, "Freeze", "freeze", "List active freezes.", "{}"],
   ["freeze_clear", false, "Freeze", "freeze", "Clear one freeze or all.", "{\"address\": 4660}"],
 
+  ["dos_io_trace_start", false, "DOS I/O journal", "dos_io_trace", "Start recording a program's INT 21h file reads and seeks with the CPU cycle budget around each call. Keeps the first 'limit' calls (max 4096), counts the rest as dropped.", "{\"limit\": 500}"],
+  ["dos_io_trace_read", true, "DOS I/O journal", "dos_io_trace", "Journal status (active, saved, dropped, session_id) and one page of records, at most 256; follow next_since.", "{\"since\": 0, \"count\": 64}"],
+  ["dos_io_trace_stop", false, "DOS I/O journal", "dos_io_trace", "Stop the recording and discard its journal. Read first.", "{}"],
+
   ["cpu_read_registers", true, "CPU & ports", "cpu_registers", "Read all CPU registers: general, segment, eip, flags.", "{}"],
   ["cpu_write_register", false, "CPU & ports", "cpu_control", "Write a CPU register. In protected mode a segment register is checked like a guest MOV (409 selector_rejected) and CS cannot be written (409 cs_write_unsupported).", "{\"register\": \"eax\", \"value\": 0}"],
   ["port_read", false, "CPU & ports", "port_io", "Read an x86 I/O port. Full mode only: many ports change device state when read.", "{\"port\": 968, \"width\": 1}"],

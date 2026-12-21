@@ -143,6 +143,23 @@ These work whether or not an engine is connected.
 - **freeze_clear** - clear one freeze or all.
   `{"address": 4660}`
 
+## DOS I/O journal (feature: dos_io_trace)
+
+For finding out what DOS file I/O does to a program's CPU cycles.
+
+- **dos_io_trace_start** - start recording a program's INT 21h file
+  reads (AH=3Fh) and seeks (AH=42h), each with the CPU cycle budget
+  before and after. Keeps the first `limit` calls (1-4096, default
+  4096) and counts later ones as dropped. Does not change the guest.
+  One recording at a time. `{"limit": 500}`
+- **dos_io_trace_read** (read-only) - status (`active`, `saved`,
+  `dropped`, `session_id`) and one page of records, at most 256. Pass
+  `next_since` as `since` until it equals `saved`. A read is charged 4
+  cycles per byte, or cut to 5 cycles when the slice holds less.
+  `{"since": 0, "count": 64}`
+- **dos_io_trace_stop** - stop and discard the journal. Read it first.
+  `{}`
+
 ## CPU and ports
 
 - **cpu_read_registers** (read-only) - read all CPU registers: general,

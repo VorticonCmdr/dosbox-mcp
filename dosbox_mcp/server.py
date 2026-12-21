@@ -17,7 +17,7 @@ import mcp.types as types
 from .config import MODES, Config
 from .connection import Connection, guard, to_error_result
 from .lifecycle import InstanceManager
-from .tools import bridge, session, screen, input as input_tools, memory, freeze, io, cpu, debug, ghidra, media, script, symbols, wait, batch
+from .tools import bridge, session, screen, input as input_tools, memory, freeze, io, cpu, debug, dos_io_trace, ghidra, media, script, symbols, wait, batch
 
 # The risk taxonomy every tool declares itself under (add_tool's `risk`
 # param), replacing a single read_only boolean:
@@ -200,6 +200,7 @@ def build_server(conn, mode: str = "full", manager=None):
                            annotate=annotate_fn)
     memory.register_snapshot(server, conn, add_tool, feature="memory")
     freeze.register(server, conn, add_tool, feature="freeze")
+    dos_io_trace.register(server, conn, add_tool, feature="dos_io_trace")
     io.register(server, conn, add_tool, feature="port_io")
     cpu.register(server, conn, add_tool, feature="cpu_control")
     cpu.register_state(server, conn, add_tool, feature="cpu_registers")

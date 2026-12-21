@@ -188,3 +188,38 @@ class TestLiveToolContracts:
         result = _call_tool(conn, "input_key", {"key": "KBD_NONE"})
         assert result.isError
         assert result.structuredContent["error_code"] == "invalid_argument"
+
+    def test_dos_io_trace_round_trip(self, live):
+        import json
+
+        conn, _manager = live
+        info = conn.get("/api/v1/dosbox/info")
+        if not info.get("features", {}).get("dos_io_trace"):
+            pytest.skip("engine has no DOS I/O journal")
+
+        def call(name, arguments):
+            result = _call_tool(conn, name, arguments)
+            assert not result.isError, result.content[0].text
+            return json.loads(result.content[0].text)
+
+        started = call("dos_io_trace_start", {"limit": 8})
+        assert started["active"] is True
+        assert started["limit"] == 8
+
+        again = _call_tool(conn, "dos_io_trace_start", {})
+        assert again.isError
+        assert again.structuredContent["http_status"] == 409
+        assert again.structuredContent["error_code"] == "io_trace_active"
+
+        # The shell at its prompt makes no INT 21h reads, so the journal
+        # stays empty; the shape is what is checked here.
+        journal = call("dos_io_trace_read", {"since": 0, "count": 4})
+        assert journal["active"] is True
+        assert journal["session_id"] == started["session_id"]
+        assert journal["dropped"] == 0
+        assert journal["next_since"] == journal["since"] + len(journal["records"])
+
+        stopped = call("dos_io_trace_stop", {})
+        assert stopped["was_active"] is True
+        assert call("dos_io_trace_stop", {})["was_active"] is False
+        assert call("dos_io_trace_read", {})["active"] is False

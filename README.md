@@ -99,7 +99,7 @@ The bridge talks to loopback addresses only; it will not reach out to a remote m
 
 ## What the agent gets
 
-88 tools across these areas - how many an agent actually sees depends on `mode` and
+91 tools across these areas - how many an agent actually sees depends on `mode` and
 what the attached engine build supports:
 
 - **Bridge** — `bridge_status`, `bridge_connect`, `bridge_disconnect`, `bridge_start`,
@@ -118,6 +118,9 @@ what the attached engine build supports:
   value with snapshot-and-diff.
 - **Freeze** — `freeze_set`, `freeze_list`, `freeze_clear`: lock an address to a fixed value
   every frame (trainer-style).
+- **DOS I/O journal** - `dos_io_trace_start`, `dos_io_trace_read`, `dos_io_trace_stop`: record a
+  program's INT 21h file reads and seeks with the CPU cycle budget around each call, to see what
+  DOS file I/O costs it (`dos_io_trace` feature).
 - **CPU & ports** — `cpu_read_registers`, `cpu_write_register`, `port_read`, `port_write`.
 - **Debugger** — `debug_status`, `debug_pause`, `debug_continue`, `debug_step`,
   `debug_step_over`, `debug_run_to`, `debug_step_out`, `debug_wait`, `debug_breakpoint_add`,
@@ -181,7 +184,7 @@ fails with 403 `insufficient_scope`:
 | Scope | Tools |
 |---|---|
 | *(none)* | `bridge_*`, `session_info`, the Ghidra mapping tools except `debug_map_auto`, the symbol tools |
-| `read` | `dosbox_status`, `mem_read`, `mem_search`, `mem_scan`, `mem_snapshot`, `mem_diff`, `mem_allocations`, `dos_memory_map`, `dos_ems_status`, `dos_xms_status`, `freeze_list`, `cpu_read_registers`, `port_read`, `drive_list`, `mount_status`, `mount_images`, `debug_map_auto`, `wait_for` |
+| `read` | `dosbox_status`, `mem_read`, `mem_search`, `mem_scan`, `mem_snapshot`, `mem_diff`, `mem_allocations`, `dos_memory_map`, `dos_ems_status`, `dos_xms_status`, `dos_io_trace_*`, `freeze_list`, `cpu_read_registers`, `port_read`, `drive_list`, `mount_status`, `mount_images`, `debug_map_auto`, `wait_for` |
 | `write` | `mem_write`, `mem_alloc`, `mem_free`, `freeze_set`, `freeze_clear`, `cpu_write_register`, `port_write`, `batch_execute` |
 | `input` | `input_*`, `replay_*`, `record_*`, `recordings_list`, `recording_delete`, `mouse_*` |
 | `media` | `screen_text`, `screen_capture`, `screen_info`, `video_capture_*` |

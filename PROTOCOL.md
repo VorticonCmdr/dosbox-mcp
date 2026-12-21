@@ -244,6 +244,7 @@ supports. Version 1.0 defines these flags, all boolean:
 | freeze | per-frame value locks |
 | debugger | execution control: pause/continue/step and breakpoints (1.1) |
 | debug_call | `debug/call`: run a guest routine from the paused state and restore the machine (1.15) |
+| dos_io_trace | `dos/io_trace`: journal of INT 21h file reads and seeks with the CPU cycle budget around each call (1.16) |
 
 A flag that is absent counts as false. Flags gate at call time: a
 client may know a route exists in the contract while the running build
@@ -267,6 +268,7 @@ verify the advertised contract against it.
 | memory | `memory/{offset}/{length}` GET, `memory/{segment}/{offset}/{length}` GET, `memory/{offset}` PUT, `memory/{segment}/{offset}` PUT, `memory/search`, `memory/scan`, `memory/snapshot`, `memory/diff`, `memory/allocate` POST, `memory/free` POST, `memory/allocations` GET | guest physical memory (feature: memory) |
 | freeze | `memory/freeze` POST/GET/DELETE | per-frame value locks (feature: freeze) |
 | dos | `dos/internals` | DOS internals incl. the MCB memory map (feature: memory) |
+| dos | `dos/io_trace` POST/GET/DELETE | journal of file reads and seeks with the CPU cycle budget around each call (feature: dos_io_trace; since 1.16.0) |
 | cpu | `cpu/register` PUT, `cpu/state` GET | writes (feature: cpu_control), reads (feature: cpu_registers) |
 | io | `io/port` GET/PUT | port I/O (feature: port_io) |
 | script | `script/load`, `script/start`, `script/status`, `script/stop`, `script/log` GET | sandboxed Lua; `script/load` takes the raw source as a text/plain body; `script/log` tails the debug log from a `debug:true` load |
@@ -538,6 +540,38 @@ Semantics that are part of the contract, not just the schemas:
   (since 1.16.0): a body that is not a JSON object, a key other than
   `address`, an `address` that is not an integer 0..4294967295. A
   misspelt key therefore never clears everything.
+- `POST/GET/DELETE /dos/io_trace` (since 1.16.0, feature
+  `dos_io_trace`, scope read for all three): a journal of the INT 21h
+  file reads (AH=3Fh) and seeks (AH=42h) the guest makes. Recording
+  does not change the guest. `POST` starts one; its optional body is
+  `{"limit": n}` with n an integer 1..4096 (default 4096), any other
+  key is a 400. It answers the status below plus `status: "ok"`, or
+  409 with `error_code` `io_trace_active` while a recording runs and
+  `guest_os_booted` once the guest has booted its own operating
+  system. `GET` answers `active`, `limit`, `saved`, `dropped`,
+  `session_id`, `since`, `next_since` and `records`, at most 256
+  records a call: `since` (0..4096, default 0) is the first sequence
+  number wanted, `count` (1..256) the page size, and a client follows
+  `next_since` until it equals `saved`. The journal keeps the first
+  `limit` calls and counts every later one in `dropped`. `session_id`
+  goes up by one with every start and is 0 before the first.
+  `DELETE` ends the recording and discards the journal; it answers
+  `was_active` and `discarded` and is safe to repeat. A record has
+  `sequence` (from 0, no gaps), `kind` (`read` or `seek`),
+  `seek_origin` (AL of a seek, else null), `caller` (`{cs, ip}`, the
+  return address of the INT 21h, or null when it could not be read
+  without touching guest state), `handle`, `raw_request` (CX of a
+  read, CX:DX of a seek), `request` (the amount the handler worked
+  with), `success`, `result` (bytes read or the new position, null
+  on failure), `dos_error` (null on success), `drive`, `disk_type`
+  (`floppy`, `hard_disk`, `cdrom`) and `disk_speed`, all three null
+  for a device or a handle that is not open, the cycle counters
+  `cycles_before_io`, `cycles_before_modify`, `cycles_after` and
+  `cycle_left`, and the emulated times `pic_before_ms` and
+  `pic_after_ms`. Only calls made through INT 21h are recorded. The
+  journal does not outlive the engine process, and a guest that
+  boots its own operating system ends the recording while leaving
+  its records readable.
 - `GET /status` answers without crossing to the emulation thread, so
   it still responds when emulation is stalled. Besides the program
   state it reports `emulation` (`running`, `paused`, `stalled`),
@@ -1316,7 +1350,9 @@ changed and the version it produces.
   shape loses a field, but several defaults and refusals change, so
   this is a minor like 1.2.0 and 1.7.0 before it, not a patch; each
   item below is marked in the text above with "since 1.16.0".
-  Additive: a batch `cpu_read` result carries `emulated_time_ms` (the
+  Additive: the `dos/io_trace` routes and the `dos_io_trace` feature
+  flag, a journal of INT 21h file reads and seeks with the CPU cycle
+  budget around each call; a batch `cpu_read` result carries `emulated_time_ms` (the
   engine's scheduler clock, which stands still while the guest is
   paused); Lua gains `dosbox.emulated_time_ms()`; `input/type` answers `typed` and `skipped`; `status` gains
   `busy`; `memory/free` answers `{status, addr}` where it sent an
